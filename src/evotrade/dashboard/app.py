@@ -1,0 +1,267 @@
+"""FastAPI single-port LAN dashboard server (REST, 10-15 Hz WebSocket, static SPA)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+
+from evotrade.core.config import ArenaConfig
+from evotrade.ecology.runner import ArenaRunner
+
+from .controller import DashboardController, UnsupportedModeError, sanitize_telemetry_json
+from .schemas import (
+    HealthResponse,
+    MutationControlRequest,
+    PauseControlRequest,
+    SpeedControlRequest,
+    SyntheticControlRequest,
+    ValidationRunRequest,
+    ValidationStatusResponse,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_FALLBACK_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark light">
+  <title>EvoTrade Arena</title>
+</head>
+<body>
+  <main id="root">
+    <h1>EvoTrade Arena Dashboard API</h1>
+    <p>Build frontend/dist via npm run build.</p>
+  </main>
+</body>
+</html>
+"""
+
+
+def _resolve_dist_dir(raw_dir: str) -> Path:
+    candidate = Path(raw_dir)
+    if candidate.is_absolute() or candidate.is_dir():
+        return candidate
+    repo_candidate = _REPO_ROOT / candidate
+    if repo_candidate.is_dir():
+        return repo_candidate
+    return candidate
+
+
+def _clamp_ws_hz(ws_hz: float | None, config: ArenaConfig) -> float:
+    raw = float(config.server.ws_hz if ws_hz is None else ws_hz)
+    return min(15.0, max(10.0, raw))
+
+
+def _sanitize_json_value(value: Any, *, nonfinite_fallback: Any = 0.0) -> Any:
+    """Recursively convert non-finite floats, bytes, and exceptions to JSON-safe values."""
+    return sanitize_telemetry_json(value, nonfinite_fallback=nonfinite_fallback)
+
+
+def create_app(
+    config: ArenaConfig | None = None,
+    *,
+    offline: bool = False,
+    runner: ArenaRunner | None = None,
+    export_dir: Path | str = "exports/finalists",
+    auto_step: bool = True,
+    ws_hz: float | None = None,
+) -> FastAPI:
+    """Create and configure the EvoTrade Arena FastAPI application."""
+    controller = DashboardController(
+        config=config,
+        offline=offline,
+        runner=runner,
+        export_dir=export_dir,
+        auto_step=auto_step,
+    )
+    eff_ws_hz = _clamp_ws_hz(ws_hz, controller.config)
+    pace_hz = max(eff_ws_hz, 10.05) if eff_ws_hz <= 10.05 else eff_ws_hz
+    ws_interval = 1.0 / pace_hz
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        controller.start()
+        try:
+            yield
+        finally:
+            controller.stop()
+
+    app = FastAPI(
+        title="EvoTrade Arena Dashboard",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.controller = controller
+    app.state.ws_hz = eff_ws_hz
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        _request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        sanitized_errors = _sanitize_json_value(exc.errors(), nonfinite_fallback="NaN")
+        return JSONResponse(status_code=422, content={"detail": sanitized_errors})
+
+    @app.exception_handler(ValidationError)
+    async def pydantic_validation_exception_handler(
+        _request: Request,
+        exc: ValidationError,
+    ) -> JSONResponse:
+        sanitized_errors = _sanitize_json_value(exc.errors(), nonfinite_fallback="NaN")
+        return JSONResponse(status_code=422, content={"detail": sanitized_errors})
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health", response_model=HealthResponse)
+    def api_health() -> dict[str, Any]:
+        health = controller.get_health()
+        health["ws_hz"] = eff_ws_hz
+        out: dict[str, Any] = _sanitize_json_value(health)
+        return out
+
+    @app.get("/api/state")
+    def api_state() -> JSONResponse:
+        sanitized = _sanitize_json_value(controller.get_state())
+        return JSONResponse(content=json.loads(json.dumps(sanitized, allow_nan=False)))
+
+    @app.get("/api/genealogy")
+    def api_genealogy() -> JSONResponse:
+        sanitized = _sanitize_json_value(controller.get_genealogy())
+        return JSONResponse(content=json.loads(json.dumps(sanitized, allow_nan=False)))
+
+    @app.get("/api/cryobank")
+    def api_cryobank() -> JSONResponse:
+        sanitized = _sanitize_json_value(controller.get_cryobank())
+        return JSONResponse(content=json.loads(json.dumps(sanitized, allow_nan=False)))
+
+    @app.get("/api/finalists")
+    def api_finalists() -> list[dict[str, Any]]:
+        res: list[dict[str, Any]] = _sanitize_json_value(controller.get_finalists())
+        return res
+
+    @app.post("/api/control/pause")
+    def api_control_pause(body: PauseControlRequest) -> dict[str, Any]:
+        return controller.set_paused(body.paused)
+
+    @app.post("/api/control/speed")
+    def api_control_speed(body: SpeedControlRequest) -> dict[str, Any]:
+        try:
+            return controller.set_speed(body.speed_multiplier)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/control/mutation")
+    def api_control_mutation(body: MutationControlRequest) -> dict[str, Any]:
+        try:
+            return controller.set_mutation_rates(
+                small_mutation_rate=body.small_mutation_rate,
+                large_mutation_rate=body.large_mutation_rate,
+                crossover_rate=body.crossover_rate,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/control/synthetic")
+    def api_control_synthetic(body: SyntheticControlRequest) -> dict[str, Any]:
+        try:
+            payload = body.model_dump(exclude_none=True)
+            return controller.update_synthetic_params(**payload)
+        except UnsupportedModeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/validation/run", response_model=ValidationStatusResponse)
+    def api_validation_run(
+        body: ValidationRunRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body if body is not None else ValidationRunRequest()
+        return controller.trigger_validation(req)
+
+    @app.get("/api/validation/status", response_model=ValidationStatusResponse)
+    def api_validation_status() -> dict[str, Any]:
+        return controller.get_validation_status()
+
+    @app.websocket("/ws/arena")
+    async def ws_arena(websocket: WebSocket) -> None:
+        await websocket.accept()
+        controller.increment_ws_clients()
+        try:
+            snapshot = _sanitize_json_value(controller.get_snapshot())
+            await websocket.send_text(json.dumps(snapshot, allow_nan=False))
+            last_seq = int(snapshot.get("seq", 0))
+            loop = asyncio.get_running_loop()
+            next_tick = loop.time() + ws_interval
+            while True:
+                now = loop.time()
+                delay = next_tick - now
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                next_tick += ws_interval
+                if next_tick < loop.time():
+                    next_tick = loop.time() + ws_interval
+                delta = _sanitize_json_value(controller.get_delta(last_seq))
+                await websocket.send_text(json.dumps(delta, allow_nan=False))
+                last_seq = int(delta.get("seq", last_seq))
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            controller.decrement_ws_clients()
+
+    dist_dir = _resolve_dist_dir(controller.config.server.frontend_dist_dir)
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    def _serve_index() -> Response:
+        index_path = dist_dir / "index.html"
+        if index_path.is_file():
+            return FileResponse(index_path, media_type="text/html")
+        return HTMLResponse(content=_FALLBACK_HTML, status_code=200)
+
+    @app.get("/", include_in_schema=False)
+    def spa_root() -> Response:
+        return _serve_index()
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_fallback(full_path: str) -> Response:
+        normalized = full_path.lstrip("/")
+        if (
+            normalized == "api"
+            or normalized.startswith("api/")
+            or normalized == "ws"
+            or normalized.startswith("ws/")
+        ):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if dist_dir.is_dir():
+            dist_root = dist_dir.resolve()
+            candidate = (dist_root / normalized).resolve()
+            if not candidate.is_relative_to(dist_root):
+                raise HTTPException(status_code=404, detail="Not Found")
+            if candidate.is_file():
+                return FileResponse(candidate)
+
+        return _serve_index()
+
+    return app
+
+
+build_app = create_app

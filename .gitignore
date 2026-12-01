@@ -1,0 +1,31 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Data & Exports (keep data/fixtures/ committed)
+data/cache/*
+!data/cache/.gitkeep
+exports/finalists/*
+!exports/finalists/.gitkeep
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS / Editor
+.DS_Store
+.env
+.env.*
+.vscode/
+.idea/
+*.log

@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Run EvoTrade Arena in Headless Turbo or Single-Port LAN Live Stream mode."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_ROOT = _REPO_ROOT / "src"
+if str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
+
+from evotrade.core.config import ArenaConfig, load_config  # noqa: E402
+from evotrade.data.feed_manager import MarketDataFeed  # noqa: E402
+from evotrade.ecology.runner import ArenaRunner  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create argument parser for scripts/run_arena.py."""
+    parser = argparse.ArgumentParser(
+        description="Run EvoTrade Arena (headless_turbo or live_stream LAN dashboard)."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to Arena YAML configuration (default: configs/default.yaml if present).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["headless_turbo", "live_stream"],
+        default=None,
+        help="Execution mode override (defaults to server.compute_mode in config).",
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Number of 1m steps to execute in headless_turbo mode (default: 200).",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help="LAN server bind host override in live_stream mode (default from config).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="LAN server bind port override in live_stream mode (default from config).",
+    )
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cpu", "mps", "cuda"],
+        default=None,
+        help="PyTorch compute device override.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Deterministic random seed override.",
+    )
+    parser.add_argument(
+        "--ws-hz",
+        type=float,
+        default=None,
+        help="WebSocket telemetry broadcast frequency in Hz (clamped to 10-15 Hz).",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Enable offline fixture fallback without remote network calls.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print headless_turbo run summary as JSON.",
+    )
+    return parser
+
+
+def run_arena(
+    *,
+    config_path: Path | str | None = None,
+    mode: str | None = None,
+    steps: int | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    device: str | None = None,
+    seed: int | None = None,
+    ws_hz: float | None = None,
+    offline: bool = False,
+    json_output: bool = False,
+) -> int:
+    """Execute EvoTrade Arena in headless_turbo or live_stream mode."""
+    overrides: dict[str, Any] = {}
+    if offline:
+        overrides["data.offline_fallback"] = True
+    if seed is not None:
+        overrides["seed"] = int(seed)
+    if device is not None:
+        overrides["server.device"] = str(device)
+    if mode is not None:
+        overrides["server.compute_mode"] = str(mode)
+    if host is not None:
+        overrides["server.host"] = str(host)
+    if port is not None:
+        overrides["server.port"] = int(port)
+    if ws_hz is not None:
+        overrides["server.ws_hz"] = float(ws_hz)
+
+    resolved_path: Path | None
+    if config_path is not None:
+        cfg_path_obj = Path(config_path)
+        if not cfg_path_obj.is_file():
+            raise FileNotFoundError(f"Config file not found: {cfg_path_obj}")
+        resolved_path = cfg_path_obj
+    else:
+        default_cfg = Path("configs/default.yaml")
+        resolved_path = default_cfg if default_cfg.is_file() else None
+    cfg: ArenaConfig = load_config(resolved_path, overrides=overrides or None)
+    eff_mode = mode if mode is not None else cfg.server.compute_mode
+
+    if eff_mode == "headless_turbo":
+        eff_steps = 200 if steps is None else int(steps)
+        if eff_steps < 0:
+            raise ValueError(f"--steps must be >= 0, got {eff_steps}")
+
+        feed = MarketDataFeed.from_config(cfg, seed=cfg.seed)
+        runner = ArenaRunner(
+            config=cfg,
+            seed=cfg.seed,
+            device=cfg.server.device,
+            feed=feed,
+        )
+        t0 = time.perf_counter()
+        exhausted = False
+        for _ in range(eff_steps):
+            try:
+                runner.step()
+            except StopIteration:
+                exhausted = True
+                break
+        elapsed_sec = max(1e-9, time.perf_counter() - t0)
+        tel = runner.get_telemetry()
+        vitals = tel.get("vital_stats", {})
+        summary = {
+            "mode": "headless_turbo",
+            "symbol": cfg.sim.symbol,
+            "device": str(runner.device),
+            "steps_executed": int(tel.get("steps_executed", 0)),
+            "exhausted": exhausted,
+            "elapsed_sec": round(elapsed_sec, 6),
+            "steps_per_sec": round(float(tel.get("steps_executed", 0)) / elapsed_sec, 4),
+            "population_size": int(tel.get("population_size", 0)),
+            "mature_count": int(vitals.get("mature_count", 0)),
+            "mean_equity": float(vitals.get("mean_equity", 0.0)),
+            "max_equity": float(vitals.get("max_equity", 0.0)),
+            "births_total": int(tel.get("births_total", 0)),
+            "deaths_total": int(tel.get("deaths_total", 0)),
+        }
+        if json_output:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"EvoTrade Arena [headless_turbo] | symbol={summary['symbol']} | "
+                f"device={summary['device']} | steps={summary['steps_executed']} | "
+                f"rate={summary['steps_per_sec']:.2f} steps/s | "
+                f"mature={summary['mature_count']} | mean_eq={summary['mean_equity']:.2f}"
+            )
+        return 0
+
+    import uvicorn
+
+    from evotrade.dashboard.app import create_app
+
+    app = create_app(
+        config=cfg,
+        offline=offline,
+        ws_hz=ws_hz,
+    )
+    uvicorn.run(
+        app,
+        host=cfg.server.host,
+        port=cfg.server.port,
+        log_level="info",
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for scripts/run_arena.py."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return run_arena(
+            config_path=args.config,
+            mode=args.mode,
+            steps=args.steps,
+            host=args.host,
+            port=args.port,
+            device=args.device,
+            seed=args.seed,
+            ws_hz=args.ws_hz,
+            offline=args.offline,
+            json_output=args.json,
+        )
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

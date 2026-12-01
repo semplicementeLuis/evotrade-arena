@@ -1,0 +1,223 @@
+export type RegimeTag = 'bull_trend' | 'bear_trend' | 'sideways' | 'high_vol_crash';
+
+export type BreedType =
+  | 'linear_logistic'
+  | 'gp_tree'
+  | 'neural_neat'
+  | 'mixture_of_experts'
+  | 'rule_specialist'
+  | 'hybrid_ensemble';
+
+export type DataMode = 'hybrid' | 'historical_only' | 'synthetic_only';
+
+export interface CandleBar {
+  ts_ms: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  spread_bps: number;
+  funding_rate: number;
+}
+
+export interface VitalStats {
+  births_total: number;
+  deaths_total: number;
+  recent_births: number;
+  recent_deaths: number;
+  birth_rate: number;
+  mortality_rate: number;
+  death_counts_by_reason: Record<string, number>;
+  mature_count: number;
+  mean_equity: number;
+  max_equity: number;
+}
+
+export interface BotSummary {
+  slot_idx: number;
+  bot_id: string;
+  breed: BreedType | string;
+  genome_hash: string;
+  fitness: number;
+  equity: number;
+  wallet_balance: number;
+  peak_equity: number;
+  closed_trades: number;
+  total_trades: number;
+  age_candles: number;
+  generation: number;
+  parent_ids: string[];
+  mature: boolean;
+  position_side: number;
+}
+
+export interface EquityCurvePoint {
+  step_idx: number;
+  ts_ms: number;
+  mean_equity: Record<string, number>;
+  best_equity: Record<string, number>;
+}
+
+export interface GenealogyEvent {
+  event_type: string;
+  step_idx: number;
+  ts_ms: number;
+  bot_id: string;
+  breed: string;
+  parent_ids: string[];
+  generation: number;
+  reason: string;
+  final_equity: number;
+  fitness: number;
+}
+
+export interface CryobankEntrySummary {
+  bot_id: string;
+  breed: string;
+  fitness: number;
+  generation: number;
+  genome_hash: string;
+}
+
+export interface CryobankSummary {
+  total_archived: number;
+  capacity_per_regime: number;
+  reinjection_pct: number;
+  cooldown_candles: number;
+  last_reinjection_step: number | null;
+  reinjections_total: number;
+  last_reinjection_reason: string | null;
+  counts_by_regime: Record<string, number>;
+  top_by_regime: Record<string, CryobankEntrySummary[]>;
+}
+
+export interface TradeEvent {
+  step_idx: number;
+  ts_ms: number;
+  bot_id: string;
+  event_type: string;
+  side: number;
+  qty: number;
+  price: number;
+  realized_pnl: number;
+  return_pct: number;
+}
+
+export interface ControlsState {
+  paused: boolean;
+  speed_multiplier: number;
+  small_mutation_rate: number;
+  large_mutation_rate: number;
+  crossover_rate: number;
+}
+
+export interface SyntheticParamsState {
+  regime_bias: Record<string, number>;
+  volatility_scale: number;
+  jump_intensity: number;
+  jump_scale: number;
+  spread_scale: number;
+  persistence_alpha: number;
+  offdiag_alpha: number;
+  garch_alpha_scale: number;
+  garch_beta_scale: number;
+  diurnal_amplitude: number;
+  base_price: number | null;
+  base_volume: number;
+  base_spread_bps: number;
+}
+
+export interface ArenaTelemetry {
+  step_idx: number;
+  steps_executed: number;
+  ts_ms: number;
+  symbol: string;
+  regime: RegimeTag | string;
+  candle: CandleBar | null;
+  recent_candles?: CandleBar[];
+  data_mode?: DataMode;
+  schema_hash?: string;
+  exhausted?: boolean;
+  population_size: number;
+  breed_counts: Record<string, number>;
+  births_total: number;
+  deaths_total: number;
+  birth_rate: number;
+  mortality_rate: number;
+  step_deaths: number;
+  step_natural_deaths: number;
+  step_displacements: number;
+  step_respawns: number;
+  step_cryobank_injected: number;
+  vital_stats: VitalStats;
+  leaderboard: BotSummary[];
+  bots: BotSummary[];
+  equity_curves: EquityCurvePoint[];
+  indicator_usage: Record<string, number>;
+  genealogy: GenealogyEvent[];
+  cryobank: CryobankSummary;
+  recent_trades: TradeEvent[];
+  controls: ControlsState;
+  synthetic_params?: SyntheticParamsState;
+}
+
+export interface WsFrame {
+  type: 'snapshot' | 'delta';
+  seq: number;
+  payload: Partial<ArenaTelemetry>;
+}
+
+export interface HealthResponse {
+  status: 'ok';
+  paused: boolean;
+  speed_multiplier: number;
+  compute_mode: 'headless_turbo' | 'live_stream';
+  device: string;
+  symbol: string;
+  data_mode: DataMode;
+  ws_hz: number;
+  ws_clients: number;
+  steps_executed: number;
+  step_idx: number;
+  schema_hash: string;
+  exhausted: boolean;
+  controls: ControlsState;
+  synthetic_params: SyntheticParamsState;
+}
+
+export interface ValidationReportSummary {
+  bot_id: string;
+  breed: string;
+  passed: boolean;
+  dsr: number;
+  failed_checks: string[];
+}
+
+export interface ValidationRunSummary {
+  schema_hash: string;
+  candidates_evaluated: number;
+  candidates_passed: number;
+  exported_count: number;
+  exported_bundles: string[];
+  reports: ValidationReportSummary[];
+}
+
+export interface ValidationStatusResponse {
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  started_at: number | null;
+  finished_at: number | null;
+  error: string | null;
+  summary: ValidationRunSummary | null;
+}
+
+export interface FinalistSummary {
+  bot_id: string;
+  breed: string;
+  symbol: string;
+  feature_schema_hash: string;
+  validation_passed: boolean;
+  dsr: number;
+  bundle_dir: string;
+  validation_report: Record<string, unknown>;
+}

@@ -1,0 +1,501 @@
+"""Thread-safe DashboardController bridging ArenaRunner, live controls, WS, and validation."""
+
+from __future__ import annotations
+
+import copy
+import math
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from evotrade.breeds.genome_ops import genome_hash
+from evotrade.breeds.registry import create_agent
+from evotrade.core.config import ArenaConfig, SyntheticParamsConfig
+from evotrade.core.interfaces import BaseAgent
+from evotrade.ecology.runner import ArenaRunner
+from evotrade.export.exporter import list_exported_finalists, select_and_export_finalists
+from evotrade.features.schema import FEATURE_SCHEMA_HASH
+from evotrade.validation.pipeline import FinalistValidationReport, ValidationPipeline
+
+from .schemas import ValidationRunRequest
+
+
+class UnsupportedModeError(ValueError):
+    """Raised when an operation is invalid for the active data feed mode."""
+
+
+def sanitize_telemetry_json(value: Any, *, nonfinite_fallback: Any = 0.0) -> Any:
+    """Recursively sanitize non-finite floats and NumPy scalars for RFC-8259 JSON."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if not math.isfinite(fval):
+            return nonfinite_fallback
+        return fval
+    if isinstance(value, np.ndarray):
+        return [
+            sanitize_telemetry_json(item, nonfinite_fallback=nonfinite_fallback)
+            for item in value.tolist()
+        ]
+    if isinstance(value, dict):
+        return {
+            str(k): sanitize_telemetry_json(v, nonfinite_fallback=nonfinite_fallback)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            sanitize_telemetry_json(item, nonfinite_fallback=nonfinite_fallback)
+            for item in value
+        ]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, BaseException):
+        return str(value)
+    return value
+
+
+class DashboardController:
+    """Thread-safe runtime controller for FastAPI REST, WebSocket, and background stepping."""
+
+    def __init__(
+        self,
+        config: ArenaConfig | None = None,
+        *,
+        offline: bool = False,
+        runner: ArenaRunner | None = None,
+        export_dir: Path | str = "exports/finalists",
+        auto_step: bool = True,
+        max_candle_history: int = 500,
+    ) -> None:
+        base_cfg = config if config is not None else ArenaConfig()
+        if offline:
+            cfg_dict = base_cfg.model_dump()
+            cfg_dict["data"]["offline_fallback"] = True
+            self.config = ArenaConfig.model_validate(cfg_dict)
+        else:
+            self.config = base_cfg.model_copy(deep=True)
+
+        self.offline = bool(offline)
+        self.export_dir = Path(export_dir)
+        self.auto_step = bool(auto_step)
+        self.runner = runner if runner is not None else ArenaRunner(config=self.config)
+
+        self._step_lock = threading.RLock()
+        self._candles_lock = threading.RLock()
+        self._ws_lock = threading.RLock()
+        self._validation_lock = threading.RLock()
+
+        self._candles: deque[dict[str, Any]] = deque(maxlen=max(32, int(max_candle_history)))
+        self._synthetic_params: SyntheticParamsConfig = self.config.data.synthetic.model_copy(
+            deep=True
+        )
+        self._ws_clients: int = 0
+        self._exhausted: bool = False
+
+        self._stop_event = threading.Event()
+        self._step_thread: threading.Thread | None = None
+        self._validation_thread: threading.Thread | None = None
+        self._validation_state: dict[str, Any] = {
+            "status": "idle",
+            "started_at": None,
+            "finished_at": None,
+            "error": None,
+            "summary": None,
+        }
+
+        # Seed candle history if the injected runner already produced a candle
+        initial_snap = self.runner.telemetry_buffer.get_snapshot()
+        initial_candle = initial_snap.get("payload", {}).get("candle")
+        if isinstance(initial_candle, dict):
+            self._candles.append(copy.deepcopy(initial_candle))
+
+    def start(self) -> None:
+        """Start background live simulation loop when auto_step is enabled."""
+        if not self.auto_step:
+            return
+        with self._step_lock:
+            if self._step_thread is not None and self._step_thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._step_thread = threading.Thread(
+                target=self._step_loop,
+                name="evotrade-dashboard-stepper",
+                daemon=True,
+            )
+            self._step_thread.start()
+
+    def stop(self) -> None:
+        """Signal background simulation loop to stop and wait briefly for exit."""
+        self._stop_event.set()
+        thread = self._step_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+        self._step_thread = None
+
+    def step_once(self) -> dict[str, Any] | None:
+        """Execute a single ArenaRunner step safely under _step_lock."""
+        with self._step_lock:
+            try:
+                tel = self.runner.step()
+            except StopIteration:
+                self._exhausted = True
+                self.runner.control_state.set_paused(True)
+                self._publish_control_patch(include_synthetic=False)
+                return None
+        candle = tel.get("candle")
+        if isinstance(candle, dict):
+            with self._candles_lock:
+                self._candles.append(copy.deepcopy(candle))
+        return tel
+
+    def _step_loop(self) -> None:
+        while not self._stop_event.is_set():
+            ctrl = self.runner.control_state
+            if ctrl.paused or self._exhausted:
+                self._stop_event.wait(0.05)
+                continue
+
+            self.step_once()
+            if self._exhausted:
+                continue
+
+            speed = max(0.01, float(ctrl.speed_multiplier))
+            delay = 0.001 if speed >= 50.0 else min(0.5, max(0.002, 0.05 / speed))
+            self._stop_event.wait(delay)
+
+    def increment_ws_clients(self) -> int:
+        with self._ws_lock:
+            self._ws_clients += 1
+            return self._ws_clients
+
+    def decrement_ws_clients(self) -> int:
+        with self._ws_lock:
+            self._ws_clients = max(0, self._ws_clients - 1)
+            return self._ws_clients
+
+    @property
+    def ws_clients(self) -> int:
+        with self._ws_lock:
+            return self._ws_clients
+
+    def get_recent_candles(self) -> list[dict[str, Any]]:
+        with self._candles_lock:
+            return copy.deepcopy(list(self._candles))
+
+    def _enrich_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        payload["recent_candles"] = self.get_recent_candles()
+        payload["data_mode"] = self.config.data.mode
+        payload["schema_hash"] = FEATURE_SCHEMA_HASH
+        with self._step_lock:
+            payload["exhausted"] = self._exhausted
+            payload["controls"] = self.runner.control_state.to_dict()
+            payload["synthetic_params"] = self._synthetic_params.model_dump(mode="json")
+        return payload
+
+    def _publish_control_patch(self, *, include_synthetic: bool = False) -> None:
+        with self._step_lock:
+            patch: dict[str, Any] = {
+                "controls": self.runner.control_state.to_dict(),
+                "exhausted": self._exhausted,
+            }
+            if include_synthetic:
+                patch["synthetic_params"] = self._synthetic_params.model_dump(mode="json")
+            self.runner.telemetry_buffer.publish_patch(patch)
+
+    def get_snapshot(self) -> dict[str, Any]:
+        """Return enriched telemetry snapshot frame."""
+        frame = self.runner.telemetry_buffer.get_snapshot()
+        payload = frame.get("payload")
+        if isinstance(payload, dict):
+            self._enrich_payload(payload)
+        sanitized: dict[str, Any] = sanitize_telemetry_json(frame)
+        return sanitized
+
+    def get_delta(self, since_seq: int) -> dict[str, Any]:
+        """Return coalesced delta frame or enriched snapshot on resync."""
+        frame = self.runner.telemetry_buffer.get_delta(since_seq)
+        if frame.get("type") == "snapshot":
+            payload = frame.get("payload")
+            if isinstance(payload, dict):
+                self._enrich_payload(payload)
+        sanitized: dict[str, Any] = sanitize_telemetry_json(frame)
+        return sanitized
+
+    def get_state(self) -> dict[str, Any]:
+        """Return full REST state payload."""
+        payload = self.get_snapshot().get("payload", {})
+        return payload if isinstance(payload, dict) else {}
+
+    def get_health(self) -> dict[str, Any]:
+        """Return server health and live control/config summary."""
+        with self._step_lock:
+            snap_payload = self.runner.telemetry_buffer.get_snapshot().get("payload", {})
+            ctrl = self.runner.control_state.to_dict()
+            syn_dump = self._synthetic_params.model_dump(mode="json")
+            exhausted = self._exhausted
+        out: dict[str, Any] = sanitize_telemetry_json(
+            {
+                "status": "ok",
+                "paused": bool(ctrl["paused"]),
+                "speed_multiplier": float(ctrl["speed_multiplier"]),
+                "compute_mode": self.config.server.compute_mode,
+                "device": str(self.runner.device),
+                "symbol": self.config.sim.symbol,
+                "data_mode": self.config.data.mode,
+                "ws_hz": float(self.config.server.ws_hz),
+                "ws_clients": self.ws_clients,
+                "steps_executed": int(snap_payload.get("steps_executed", 0)),
+                "step_idx": int(snap_payload.get("step_idx", 0)),
+                "schema_hash": FEATURE_SCHEMA_HASH,
+                "exhausted": exhausted,
+                "controls": ctrl,
+                "synthetic_params": syn_dump,
+            }
+        )
+        return out
+
+    def get_genealogy(self) -> dict[str, Any]:
+        """Return vital rates, genealogy events, and living bot lineage records."""
+        payload = self.runner.telemetry_buffer.get_snapshot().get("payload", {})
+        bots = payload.get("bots", [])
+        lineage = [
+            {
+                "bot_id": b.get("bot_id"),
+                "breed": b.get("breed"),
+                "generation": b.get("generation", 0),
+                "parent_ids": b.get("parent_ids", []),
+                "mature": bool(b.get("mature", False)),
+                "fitness": b.get("fitness", 0.0),
+                "genome_hash": b.get("genome_hash"),
+            }
+            for b in bots
+            if isinstance(b, dict)
+        ]
+        out: dict[str, Any] = sanitize_telemetry_json(
+            {
+                "step_idx": int(payload.get("step_idx", 0)),
+                "births_total": int(payload.get("births_total", 0)),
+                "deaths_total": int(payload.get("deaths_total", 0)),
+                "birth_rate": float(payload.get("birth_rate", 0.0)),
+                "mortality_rate": float(payload.get("mortality_rate", 0.0)),
+                "vital_stats": payload.get("vital_stats", {}),
+                "events": payload.get("genealogy", []),
+                "bots_lineage": lineage,
+            }
+        )
+        return out
+
+    def get_cryobank(self) -> dict[str, Any]:
+        """Return Multi-Regime Cryobank Hall-of-Fame summary."""
+        payload = self.runner.telemetry_buffer.get_snapshot().get("payload", {})
+        cryo = payload.get("cryobank", {})
+        out: dict[str, Any] = sanitize_telemetry_json(
+            copy.deepcopy(cryo) if isinstance(cryo, dict) else {}
+        )
+        return out
+
+    def get_finalists(self) -> list[dict[str, Any]]:
+        """List exported finalist bundles from export_dir."""
+        out: list[dict[str, Any]] = sanitize_telemetry_json(
+            list_exported_finalists(self.export_dir)
+        )
+        return out
+
+    def set_paused(self, paused: bool) -> dict[str, Any]:
+        """Pause or resume live simulation stepping."""
+        with self._step_lock:
+            self.runner.control_state.set_paused(paused)
+            self._publish_control_patch(include_synthetic=False)
+            controls = self.runner.control_state.to_dict()
+        return {"status": "ok", "controls": controls}
+
+    def set_speed(self, speed_multiplier: float) -> dict[str, Any]:
+        """Set live simulation speed multiplier (> 0)."""
+        with self._step_lock:
+            self.runner.control_state.set_speed(speed_multiplier)
+            self._publish_control_patch(include_synthetic=False)
+            controls = self.runner.control_state.to_dict()
+        return {"status": "ok", "controls": controls}
+
+    def set_mutation_rates(
+        self,
+        small_mutation_rate: float | None = None,
+        large_mutation_rate: float | None = None,
+        crossover_rate: float | None = None,
+    ) -> dict[str, Any]:
+        """Update mutation and crossover rates for future offspring."""
+        with self._step_lock:
+            self.runner.control_state.set_mutation_rates(
+                small_mutation_rate=small_mutation_rate,
+                large_mutation_rate=large_mutation_rate,
+                crossover_rate=crossover_rate,
+            )
+            self._publish_control_patch(include_synthetic=False)
+            controls = self.runner.control_state.to_dict()
+        return {"status": "ok", "controls": controls}
+
+    def update_synthetic_params(self, **kwargs: Any) -> dict[str, Any]:
+        """Validate and queue live synthetic market parameter overrides."""
+        if self.config.data.mode == "historical_only":
+            raise UnsupportedModeError(
+                "Synthetic market parameters cannot be updated in historical_only mode"
+            )
+        clean_updates = {k: v for k, v in kwargs.items() if v is not None}
+        if not clean_updates:
+            raise ValueError("At least one synthetic parameter update must be provided")
+
+        with self._step_lock:
+            merged = self._synthetic_params.model_dump()
+            for key, value in clean_updates.items():
+                if key not in merged:
+                    raise ValueError(f"Unknown synthetic parameter: {key!r}")
+                merged[key] = value
+            validated = SyntheticParamsConfig.model_validate(merged)
+            self._synthetic_params = validated
+            self.runner.control_state.queue_synthetic_params(**clean_updates)
+            syn_dump = validated.model_dump(mode="json")
+            self._publish_control_patch(include_synthetic=True)
+
+        return {"status": "ok", "synthetic_params": syn_dump}
+
+    def _collect_candidates_locked(self, limit: int) -> tuple[list[BaseAgent], int, int]:
+        seen_hashes: set[str] = set()
+        candidates: list[BaseAgent] = []
+
+        sorted_bots = sorted(
+            self.runner.population.bots,
+            key=lambda b: (1 if b.mature else 0, b.fitness, b.account.equity),
+            reverse=True,
+        )
+        for bot in sorted_bots:
+            if bot.genome_hash in seen_hashes:
+                continue
+            seen_hashes.add(bot.genome_hash)
+            candidates.append(bot.agent)
+            if len(candidates) >= limit:
+                break
+
+        if len(candidates) < limit:
+            for entry in self.runner.cryobank.get_entries():
+                g_hash = entry.genome_hash or genome_hash(entry.genome)
+                if g_hash in seen_hashes:
+                    continue
+                seen_hashes.add(g_hash)
+                agent = create_agent(
+                    breed=entry.breed,
+                    bot_id=entry.bot_id,
+                    seed=self.runner.seed,
+                    genome=entry.genome,
+                    config=self.runner.config.breeds,
+                )
+                candidates.append(agent)
+                if len(candidates) >= limit:
+                    break
+
+        n_trials = max(len(candidates), int(self.runner.population.births_total), 1)
+        return candidates, n_trials, self.runner.seed
+
+    def get_validation_status(self) -> dict[str, Any]:
+        """Return current background 3-stage validation job status."""
+        with self._validation_lock:
+            return copy.deepcopy(self._validation_state)
+
+    def trigger_validation(self, req: ValidationRunRequest) -> dict[str, Any]:
+        """Launch asynchronous 3-stage validation & finalist export if not already running."""
+        with self._validation_lock:
+            if self._validation_state["status"] == "running":
+                return copy.deepcopy(self._validation_state)
+            self._validation_state = {
+                "status": "running",
+                "started_at": time.time(),
+                "finished_at": None,
+                "error": None,
+                "summary": None,
+            }
+
+        thread = threading.Thread(
+            target=self._run_validation_job,
+            args=(req,),
+            name="evotrade-dashboard-validation",
+            daemon=True,
+        )
+        self._validation_thread = thread
+        thread.start()
+        return self.get_validation_status()
+
+    def _run_validation_job(self, req: ValidationRunRequest) -> None:
+        try:
+            with self._step_lock:
+                candidates, n_trials, eff_seed = self._collect_candidates_locked(
+                    limit=req.candidate_limit
+                )
+
+            eff_offline = self.offline if req.offline is None else bool(req.offline)
+            pipeline = ValidationPipeline(config=self.config)
+            windows = pipeline.build_windows(
+                total_bars=int(req.validation_bars),
+                seed=eff_seed,
+                offline=eff_offline,
+            )
+
+            results: list[tuple[BaseAgent, FinalistValidationReport]] = []
+            for agent in candidates:
+                report = pipeline.validate_agent(
+                    agent=agent,
+                    step_views_by_symbol=windows,
+                    n_trials=n_trials,
+                    seed=eff_seed,
+                    offline=eff_offline,
+                )
+                results.append((agent, report))
+
+            exported_paths = select_and_export_finalists(
+                candidates_and_reports=results,
+                config=self.config,
+                output_dir=self.export_dir,
+                min_k=req.min_k,
+                top_k=req.top_k,
+                schema_hash=FEATURE_SCHEMA_HASH,
+            )
+
+            summary = {
+                "schema_hash": FEATURE_SCHEMA_HASH,
+                "candidates_evaluated": len(results),
+                "candidates_passed": sum(1 for _, rep in results if rep.passed),
+                "exported_count": len(exported_paths),
+                "exported_bundles": [str(p) for p in exported_paths],
+                "reports": [
+                    {
+                        "bot_id": agent.bot_id,
+                        "breed": agent.breed.value,
+                        "passed": rep.passed,
+                        "dsr": rep.dsr,
+                        "failed_checks": rep.failed_checks,
+                    }
+                    for agent, rep in results
+                ],
+            }
+            with self._validation_lock:
+                self._validation_state = {
+                    "status": "completed",
+                    "started_at": self._validation_state["started_at"],
+                    "finished_at": time.time(),
+                    "error": None,
+                    "summary": summary,
+                }
+        except Exception as exc:
+            with self._validation_lock:
+                self._validation_state = {
+                    "status": "failed",
+                    "started_at": self._validation_state["started_at"],
+                    "finished_at": time.time(),
+                    "error": str(exc),
+                    "summary": None,
+                }

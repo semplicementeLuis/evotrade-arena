@@ -1,0 +1,155 @@
+# EvoTrade Arena — Synthetic-Only High-Shock Stress Curriculum
+seed: 42
+
+sim:
+  initial_capital: 100.0
+  symbol: "BTC/USDT"
+  max_leverage: 3.0
+  maker_fee: 0.0002
+  taker_fee: 0.00055
+  maint_margin_rate: 0.005
+  base_slippage: 0.0002
+  vol_slippage_k: 0.08
+  max_slippage: 0.0075
+  default_spread_bps: 2.0
+  latency_candles: 0
+  funding_interval_ms: 28800000
+  tp_uses_maker_fee: true
+  sl_uses_taker_fee: true
+  pair_overrides: {}
+
+data:
+  mode: "synthetic_only"
+  symbol: "BTC/USDT"
+  exchange_id: "binanceusdm"
+  cache_dir: "data/cache"
+  fixture_path: "data/fixtures/btc_usdt_1m_sample.parquet"
+  cache_format: "parquet"
+  offline_fallback: true
+  exhaustion_policy: "synthetic_continuation"
+  historical_chunk_candles: 10080
+  synthetic_chunk_candles: 4320
+  hybrid_curriculum_historical_ratio: 0.0
+  hybrid_curriculum_stages:
+    - "synthetic"
+  synthetic:
+    regime_bias:
+      bull_trend: 0.15
+      bear_trend: 0.30
+      sideways: 0.20
+      high_vol_crash: 0.35
+    volatility_scale: 1.8
+    jump_intensity: 3.5
+    jump_scale: 1.5
+    spread_scale: 2.0
+    persistence_alpha: 14.0
+    offdiag_alpha: 0.8
+    garch_alpha_scale: 1.2
+    garch_beta_scale: 0.98
+    diurnal_amplitude: 0.45
+    base_price: null
+    base_volume: 25.0
+    base_spread_bps: 2.5
+
+features:
+  ring_buffer_capacity: 2048
+  atr_period: 14
+  rsi_period: 14
+  adx_period: 14
+  vwap_window: 60
+  vol_z_window: 30
+  pivot_lookback: 10
+  eps: 1.0e-8
+
+breeds:
+  enabled_breeds:
+    - "linear_logistic"
+    - "gp_tree"
+    - "neural_neat"
+    - "mixture_of_experts"
+    - "rule_specialist"
+    - "hybrid_ensemble"
+  default_window: 32
+  gp_max_depth: 6
+  gp_max_nodes: 63
+  gp_anti_bloat_lambda: 0.002
+  neural_max_hidden: 64
+  moe_num_experts: 4
+  rule_num_clauses: 4
+  min_sl_atr_mult: 0.5
+  max_sl_atr_mult: 6.0
+  min_tp_atr_mult: 0.5
+  max_tp_atr_mult: 10.0
+  max_limit_offset_atr: 2.0
+
+ecology:
+  total_population: 144
+  initial_per_breed: 24
+  breed_floor_pct: 0.10
+  critical_drawdown_pct: 0.50
+  min_tradable_equity: 5.0
+  min_age_candles: 720
+  min_closed_trades: 25
+  newborn_grace_candles: 240
+  inactivity_grace_hours: 6.0
+  metabolic_decay_per_hour: 0.25
+  rolling_window_candles: 2880
+  w_sortino: 0.35
+  w_calmar: 0.25
+  w_profit_factor: 0.20
+  lambda_dd_quad: 2.50
+  lcb_z: 1.645
+  trade_count_shrinkage_k: 30.0
+  crossover_rate: 0.65
+  small_mutation_rate: 0.80
+  small_mutation_sigma: 0.05
+  large_mutation_rate: 0.12
+  large_mutation_sigma: 0.30
+  tournament_k: 4
+  cryobank_capacity_per_regime: 24
+  cryobank_reinjection_pct: 0.12
+  mortality_spike_window_candles: 60
+  mortality_spike_threshold: 0.10
+  regime_shift_cooldown_candles: 120
+
+validation:
+  embargo_candles: 120
+  walk_forward_folds: 4
+  s1_min_oos_sharpe: 0.80
+  s1_min_oos_sortino: 1.10
+  s1_min_oos_pf: 1.15
+  s1_max_oos_dd: 0.25
+  s1_min_oos_trades: 30
+  s1_min_wf_positive_folds: 3
+  s1_min_cross_asset_pf: 1.05
+  s1_min_cross_asset_positive_ratio: 0.50
+  bootstrap_iterations: 1000
+  bootstrap_mean_block_len: 30
+  s2_min_p05_return: -0.02
+  s2_min_p50_return: 0.05
+  s2_min_prob_positive: 0.80
+  s2_max_p95_dd: 0.35
+  perturbation_iterations: 200
+  perturbation_slippage_jitter: 0.30
+  perturbation_skip_prob: 0.05
+  s2_min_perturbation_pass_rate: 0.80
+  stress_slippage_mult: 2.0
+  stress_maker_fee: 0.0004
+  stress_taker_fee: 0.0011
+  stress_latency_candles: 1
+  s3_min_stress_pf: 1.00
+  s3_max_stress_dd: 0.35
+  s3_min_dsr: 0.95
+  export_min_k: 3
+  export_top_k: 5
+  cross_asset_symbols:
+    - "ETH/USDT"
+    - "SOL/USDT"
+
+server:
+  host: "0.0.0.0"
+  port: 8000
+  ws_hz: 12.0
+  compute_mode: "headless_turbo"
+  device: "auto"
+  frontend_dist_dir: "frontend/dist"
