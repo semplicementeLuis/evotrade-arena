@@ -296,5 +296,72 @@ class MultiRegimeCryobank:
             "top_by_regime": by_regime,
         }
 
+    def get_state(self) -> dict[str, Any]:
+        """Serialize full Cryobank Hall-of-Fame (including genomes) for checkpointing."""
+        buckets_out: dict[str, list[dict[str, Any]]] = {}
+        for reg in RegimeTag:
+            buckets_out[reg.value] = [
+                {
+                    "bot_id": e.bot_id,
+                    "breed": e.breed.value,
+                    "regime": e.regime.value,
+                    "genome": copy.deepcopy(e.genome),
+                    "genome_hash": e.genome_hash,
+                    "fitness": float(e.fitness),
+                    "generation": int(e.generation),
+                    "parent_ids": list(e.parent_ids),
+                    "archived_step": int(e.archived_step),
+                    "closed_trades": int(e.closed_trades),
+                }
+                for e in self._buckets[reg]
+            ]
+        return {
+            "capacity_per_regime": self.capacity_per_regime,
+            "reinjection_pct": self.reinjection_pct,
+            "cooldown_candles": self.cooldown_candles,
+            "last_reinjection_step": self._last_reinjection_step,
+            "reinjections_total": self._reinjections_total,
+            "last_reinjection_reason": self._last_reinjection_reason,
+            "buckets": buckets_out,
+        }
+
+    def set_state(self, state: dict[str, Any]) -> None:
+        """Restore full Cryobank Hall-of-Fame from a checkpoint dictionary."""
+        last_step = state.get("last_reinjection_step")
+        self._last_reinjection_step = None if last_step is None else int(last_step)
+        self._reinjections_total = int(state.get("reinjections_total", 0))
+        last_reason = state.get("last_reinjection_reason")
+        self._last_reinjection_reason = None if last_reason is None else str(last_reason)
+
+        self._buckets = {reg: [] for reg in RegimeTag}
+        raw_buckets = state.get("buckets", {})
+        if isinstance(raw_buckets, dict):
+            for reg in RegimeTag:
+                raw_list = raw_buckets.get(reg.value, [])
+                if not isinstance(raw_list, list):
+                    continue
+                entries: list[CryobankEntry] = []
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    genome_copy = copy.deepcopy(item.get("genome", {}))
+                    g_hash = str(item.get("genome_hash") or genome_hash(genome_copy))
+                    entries.append(
+                        CryobankEntry(
+                            bot_id=str(item["bot_id"]),
+                            breed=BreedType(str(item["breed"])),
+                            regime=reg,
+                            genome=genome_copy,
+                            genome_hash=g_hash,
+                            fitness=float(item.get("fitness", 0.0)),
+                            generation=int(item.get("generation", 0)),
+                            parent_ids=tuple(str(p) for p in item.get("parent_ids", [])),
+                            archived_step=int(item.get("archived_step", 0)),
+                            closed_trades=int(item.get("closed_trades", 0)),
+                        )
+                    )
+                entries.sort(key=lambda e: (-e.fitness, e.archived_step, e.bot_id))
+                self._buckets[reg] = entries[: self.capacity_per_regime]
+
 
 Cryobank = MultiRegimeCryobank

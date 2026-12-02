@@ -127,6 +127,7 @@ class ValidationRunRequest(BaseModel):
     min_k: int | None = Field(default=None, ge=1, le=10)
     top_k: int | None = Field(default=None, ge=1, le=10)
     offline: bool | None = None
+    bot_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def _validate_k_bounds(self) -> ValidationRunRequest:
@@ -135,6 +136,22 @@ class ValidationRunRequest(BaseModel):
                 f"min_k ({self.min_k}) must be <= top_k ({self.top_k})"
             )
         return self
+
+
+class CheckpointSaveRequest(BaseModel):
+    """Request payload for saving a full EvoTrade Arena ecosystem checkpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=64)
+
+
+class CheckpointLoadRequest(BaseModel):
+    """Request payload for restoring an EvoTrade Arena ecosystem checkpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(..., min_length=1, max_length=128)
 
 
 class ValidationStatusResponse(BaseModel):
@@ -156,6 +173,8 @@ class HealthResponse(BaseModel):
     compute_mode: Literal["headless_turbo", "live_stream"]
     device: str
     symbol: str
+    curriculum_symbols: list[str] = Field(default_factory=list)
+    asset_switches_total: int = 0
     data_mode: Literal["hybrid", "historical_only", "synthetic_only"]
     ws_hz: float
     ws_clients: int

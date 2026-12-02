@@ -103,6 +103,26 @@ class CausalVolatilityEstimator:
         self._last_atr_pct = self._atr / max(candle.close, 1e-8)
         return self._last_atr_pct
 
+    def get_state(self) -> dict[str, float | int | None]:
+        """Serialize volatility estimator state for checkpointing."""
+        return {
+            "period": self.period,
+            "prev_close": self._prev_close,
+            "atr": self._atr,
+            "count": self._count,
+            "tr_sum": self._tr_sum,
+            "last_atr_pct": self._last_atr_pct,
+        }
+
+    def set_state(self, state: dict[str, float | int | None]) -> None:
+        """Restore volatility estimator state from a checkpoint dictionary."""
+        prev = state.get("prev_close")
+        self._prev_close = None if prev is None else float(prev)
+        self._atr = float(state.get("atr") or 0.0)
+        self._count = int(state.get("count") or 0)
+        self._tr_sum = float(state.get("tr_sum") or 0.0)
+        self._last_atr_pct = float(state.get("last_atr_pct") or 0.0)
+
 
 def half_spread_rate(spread_bps: float) -> float:
     """Convert total bid-ask spread in bps to fractional half-spread."""

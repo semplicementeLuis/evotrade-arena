@@ -18,7 +18,7 @@ from evotrade.core.rng import derive_seed, make_numpy_rng
 from evotrade.core.types import AccountState, BreedType, DeathReason, PositionSide, RegimeTag
 from evotrade.ecology.metabolism import check_death
 from evotrade.evolution.cryobank import CryobankEntry, MultiRegimeCryobank
-from evotrade.evolution.fitness import compute_fitness
+from evotrade.evolution.fitness import FitnessBreakdown, compute_fitness_breakdown
 from evotrade.evolution.selection import (
     compute_breed_floors,
     is_mature,
@@ -51,6 +51,8 @@ class BotRecord:
     metabolic_drained: bool = False
     last_metabolic_drain: float = 0.0
     bloat_penalty: float = 0.0
+    recent_trades: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=120))
+    last_breakdown: FitnessBreakdown | None = None
 
     def update_metrics(
         self,
@@ -83,13 +85,15 @@ class BotRecord:
                     rolling_dd = dd
 
         window_rets = [r for _, r in self.rolling_trade_returns]
-        self.fitness = compute_fitness(
+        breakdown = compute_fitness_breakdown(
             trade_returns=window_rets,
             max_drawdown=rolling_dd,
             closed_trades=len(window_rets),
             bloat_penalty=self.bloat_penalty,
             config=config,
         )
+        self.last_breakdown = breakdown
+        self.fitness = breakdown.score
         self.mature = is_mature(
             age_candles=self.age_candles,
             closed_trades=self.closed_trades,
@@ -746,6 +750,223 @@ class PopulationManager:
             "mean_equity": round(float(np.mean(equities)), 4) if equities else 0.0,
             "max_equity": round(float(np.max(equities)), 4) if equities else 0.0,
         }
+
+    def get_bot_by_id(self, bot_id: str) -> BotRecord | None:
+        """Locate a living BotRecord by its bot_id."""
+        for b in self.bots:
+            if b.bot_id == bot_id:
+                return b
+        return None
+
+    def get_state(self) -> dict[str, Any]:
+        """Serialize complete living population, genealogy, and equity curves for checkpoints."""
+        bots_payload: list[dict[str, Any]] = []
+        for b in self.bots:
+            acc = b.account
+            bots_payload.append(
+                {
+                    "slot_idx": int(b.slot_idx),
+                    "bot_id": b.bot_id,
+                    "breed": b.breed.value,
+                    "genome": b.agent.export_genome(),
+                    "genome_hash": b.genome_hash,
+                    "parent_ids": list(b.parent_ids),
+                    "generation": int(b.generation),
+                    "birth_step": int(b.birth_step),
+                    "age_candles": int(b.age_candles),
+                    "closed_trades": int(b.closed_trades),
+                    "rolling_trade_returns": [
+                        [int(s), float(r)] for s, r in b.rolling_trade_returns
+                    ],
+                    "rolling_equities": [float(e) for e in b.rolling_equities],
+                    "fitness": float(b.fitness),
+                    "mature": bool(b.mature),
+                    "metabolic_drained": bool(b.metabolic_drained),
+                    "last_metabolic_drain": float(b.last_metabolic_drain),
+                    "bloat_penalty": float(b.bloat_penalty),
+                    "recent_trades": list(b.recent_trades),
+                    "account": {
+                        "wallet_balance": float(acc.wallet_balance),
+                        "equity": float(acc.equity),
+                        "peak_equity": float(acc.peak_equity),
+                        "position_side": int(acc.position_side),
+                        "position_qty": float(acc.position_qty),
+                        "entry_price": float(acc.entry_price),
+                        "sl_price": None if acc.sl_price is None else float(acc.sl_price),
+                        "tp_price": None if acc.tp_price is None else float(acc.tp_price),
+                        "liq_price": None if acc.liq_price is None else float(acc.liq_price),
+                        "hold_candles": int(acc.hold_candles),
+                        "cooldown_remaining": int(acc.cooldown_remaining),
+                        "total_trades": int(acc.total_trades),
+                        "liquidated": bool(acc.liquidated),
+                        "inactive_candles": int(acc.inactive_candles),
+                        "entry_wallet_balance": float(acc.entry_wallet_balance),
+                    },
+                }
+            )
+
+        genealogy_payload = [
+            {
+                "event_type": ev.event_type,
+                "step_idx": int(ev.step_idx),
+                "ts_ms": int(ev.ts_ms),
+                "bot_id": ev.bot_id,
+                "breed": ev.breed.value,
+                "parent_ids": list(ev.parent_ids),
+                "generation": int(ev.generation),
+                "reason": ev.reason,
+                "final_equity": float(ev.final_equity),
+                "fitness": float(ev.fitness),
+            }
+            for ev in self.genealogy_log
+        ]
+
+        return {
+            "next_seq": int(self._next_seq),
+            "births_total": int(self.births_total),
+            "deaths_total": int(self.deaths_total),
+            "death_counts_by_reason": dict(self.death_counts_by_reason),
+            "recent_death_steps": list(self._recent_death_steps),
+            "recent_birth_steps": list(self._recent_birth_steps),
+            "genealogy_log": genealogy_payload,
+            "equity_curve_history": list(self.equity_curve_history),
+            "bots": bots_payload,
+        }
+
+    def set_state(self, state: dict[str, Any]) -> None:
+        """Restore living population, genealogy, and equity history from a checkpoint."""
+        raw_bots = state.get("bots", [])
+        if not isinstance(raw_bots, list) or len(raw_bots) != self.total_population:
+            raise ValueError(
+                f"Checkpoint population size mismatch: expected {self.total_population}, "
+                f"got {len(raw_bots) if isinstance(raw_bots, list) else 'invalid'}"
+            )
+
+        self._next_seq = int(state.get("next_seq", len(raw_bots)))
+        self.births_total = int(state.get("births_total", 0))
+        self.deaths_total = int(state.get("deaths_total", 0))
+        raw_reasons = state.get("death_counts_by_reason", {})
+        self.death_counts_by_reason = {r.value: 0 for r in DeathReason}
+        if isinstance(raw_reasons, dict):
+            for k, v in raw_reasons.items():
+                self.death_counts_by_reason[str(k)] = int(v)
+
+        self._recent_death_steps = deque(int(s) for s in state.get("recent_death_steps", []))
+        self._recent_birth_steps = deque(int(s) for s in state.get("recent_birth_steps", []))
+
+        self.genealogy_log = deque(maxlen=512)
+        for ev in state.get("genealogy_log", []):
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("event_type", "birth"))
+            if ev_type not in ("birth", "death", "cryobank_reinjection"):
+                ev_type = "birth"
+            self.genealogy_log.append(
+                VitalEvent(
+                    event_type=ev_type,  # type: ignore[arg-type]
+                    step_idx=int(ev.get("step_idx", 0)),
+                    ts_ms=int(ev.get("ts_ms", 0)),
+                    bot_id=str(ev.get("bot_id", "")),
+                    breed=BreedType(str(ev["breed"])),
+                    parent_ids=tuple(str(p) for p in ev.get("parent_ids", [])),
+                    generation=int(ev.get("generation", 0)),
+                    reason=None if ev.get("reason") is None else str(ev["reason"]),
+                    final_equity=float(ev.get("final_equity", 100.0)),
+                    fitness=float(ev.get("fitness", 0.0)),
+                )
+            )
+
+        self.equity_curve_history = deque(
+            (dict(pt) for pt in state.get("equity_curve_history", []) if isinstance(pt, dict)),
+            maxlen=512,
+        )
+
+        restored_bots: list[BotRecord] = []
+        lam_bloat = float(self.breeds_config.gp_anti_bloat_lambda)
+        for item in raw_bots:
+            slot_idx = int(item["slot_idx"])
+            bot_id = str(item["bot_id"])
+            breed = BreedType(str(item["breed"]))
+            genome = item["genome"]
+            agent_seed = derive_seed(self.seed, "restore", slot_idx, bot_id)
+            agent = self.registry.create_agent(
+                breed=breed,
+                bot_id=bot_id,
+                seed=agent_seed,
+                genome=genome,
+            )
+            acc_d = item["account"]
+            acct = AccountState(
+                wallet_balance=float(acc_d["wallet_balance"]),
+                equity=float(acc_d["equity"]),
+                peak_equity=float(acc_d["peak_equity"]),
+                position_side=PositionSide(int(acc_d["position_side"])),
+                position_qty=float(acc_d["position_qty"]),
+                entry_price=float(acc_d["entry_price"]),
+                sl_price=None if acc_d.get("sl_price") is None else float(acc_d["sl_price"]),
+                tp_price=None if acc_d.get("tp_price") is None else float(acc_d["tp_price"]),
+                liq_price=None if acc_d.get("liq_price") is None else float(acc_d["liq_price"]),
+                hold_candles=int(acc_d.get("hold_candles", 0)),
+                cooldown_remaining=int(acc_d.get("cooldown_remaining", 0)),
+                total_trades=int(acc_d.get("total_trades", 0)),
+                liquidated=bool(acc_d.get("liquidated", False)),
+                inactive_candles=int(acc_d.get("inactive_candles", 0)),
+                entry_wallet_balance=float(
+                    acc_d.get("entry_wallet_balance", acc_d["wallet_balance"])
+                ),
+            )
+            r_trades = deque(
+                (int(pair[0]), float(pair[1])) for pair in item.get("rolling_trade_returns", [])
+            )
+            r_eqs = deque(float(x) for x in item.get("rolling_equities", [acct.equity]))
+            bot_trades: deque[dict[str, Any]] = deque(
+                (dict(t) for t in item.get("recent_trades", []) if isinstance(t, dict)),
+                maxlen=120,
+            )
+            bloat = float(item.get("bloat_penalty", _extract_bloat(agent, lam_bloat)))
+            window_rets = [r for _, r in r_trades]
+            rolling_dd = 0.0
+            peak = 0.0
+            for eq in r_eqs:
+                if eq > peak:
+                    peak = eq
+                elif peak > 0.0:
+                    dd = (peak - eq) / peak
+                    if dd > rolling_dd:
+                        rolling_dd = dd
+            breakdown = compute_fitness_breakdown(
+                trade_returns=window_rets,
+                max_drawdown=rolling_dd,
+                closed_trades=len(window_rets),
+                bloat_penalty=bloat,
+                config=self.ecology_config,
+            )
+            rec = BotRecord(
+                slot_idx=slot_idx,
+                bot_id=bot_id,
+                breed=breed,
+                agent=agent,
+                genome_hash=str(item.get("genome_hash") or _extract_genome_hash(agent)),
+                account=acct,
+                parent_ids=tuple(str(p) for p in item.get("parent_ids", [])),
+                generation=int(item.get("generation", 0)),
+                birth_step=int(item.get("birth_step", 0)),
+                age_candles=int(item.get("age_candles", 0)),
+                closed_trades=int(item.get("closed_trades", 0)),
+                rolling_trade_returns=r_trades,
+                rolling_equities=r_eqs,
+                fitness=float(item.get("fitness", breakdown.score)),
+                mature=bool(item.get("mature", False)),
+                metabolic_drained=bool(item.get("metabolic_drained", False)),
+                last_metabolic_drain=float(item.get("last_metabolic_drain", 0.0)),
+                bloat_penalty=bloat,
+                recent_trades=bot_trades,
+                last_breakdown=breakdown,
+            )
+            restored_bots.append(rec)
+
+        restored_bots.sort(key=lambda b: b.slot_idx)
+        self.bots = restored_bots
 
 
 Population = PopulationManager

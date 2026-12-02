@@ -12,25 +12,30 @@ import {
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
+import { Eye } from 'lucide-react';
 import type { BotSummary, CandleBar, TradeEvent } from '../types/telemetry';
 import { formatFixed } from '../utils/format';
 
 interface CandlestickPanelProps {
   candles: CandleBar[];
   recentTrades: TradeEvent[];
+  focusedBotTrades?: TradeEvent[];
   leaderboard: BotSummary[];
   allBots: BotSummary[];
   selectedBotId: string | null;
   onSelectBotId: (botId: string | null) => void;
+  onInspectBotId: (botId: string) => void;
 }
 
 export function CandlestickPanel({
   candles,
   recentTrades,
+  focusedBotTrades,
   leaderboard,
   allBots,
   selectedBotId,
   onSelectBotId,
+  onInspectBotId,
 }: CandlestickPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -135,9 +140,17 @@ export function CandlestickPanel({
     const maxTime = candleData[candleData.length - 1].time;
     const targetId = activeBot?.bot_id;
 
-    const filteredTrades = targetId
-      ? recentTrades.filter((t) => t.bot_id === targetId)
-      : recentTrades.slice(-20);
+    const dedicatedMatches =
+      focusedBotTrades && targetId && focusedBotTrades.some((t) => t.bot_id === targetId)
+        ? focusedBotTrades.filter((t) => t.bot_id === targetId)
+        : null;
+
+    const filteredTrades =
+      dedicatedMatches && dedicatedMatches.length > 0
+        ? dedicatedMatches
+        : targetId
+          ? recentTrades.filter((t) => t.bot_id === targetId)
+          : recentTrades.slice(-20);
 
     const markers: SeriesMarker<Time>[] = filteredTrades
       .map((t) => {
@@ -174,7 +187,7 @@ export function CandlestickPanel({
 
     markersPluginRef.current?.detach();
     markersPluginRef.current = createSeriesMarkers(series, markers);
-  }, [activeBot?.bot_id, candleData, recentTrades]);
+  }, [activeBot?.bot_id, candleData, focusedBotTrades, recentTrades]);
 
   const selectableBots = leaderboard.length > 0 ? leaderboard : allBots.slice(0, 12);
 
@@ -206,6 +219,17 @@ export function CandlestickPanel({
               </option>
             ))}
           </select>
+          {activeBot && (
+            <button
+              type="button"
+              className="btn-chip"
+              onClick={() => onInspectBotId(activeBot.bot_id)}
+              title="Apri Bot Inspector (genoma, breakdown e trade)"
+            >
+              <Eye size={14} aria-hidden="true" />
+              <span>Ispeziona</span>
+            </button>
+          )}
         </div>
       </div>
 

@@ -19,6 +19,11 @@ const REGIME_LABELS: Record<string, { label: string; tone: string }> = {
 
 export function HeaderBar({ telemetry, health, wsStatus, onTogglePause }: HeaderBarProps) {
   const symbol = telemetry?.symbol ?? health?.symbol ?? 'BTC/USDT';
+  const curriculum = telemetry?.curriculum_symbols ?? health?.curriculum_symbols ?? [];
+  const assetSwitches = safeNum(
+    telemetry?.asset_switches_total ?? health?.asset_switches_total,
+    0,
+  );
   const regime = telemetry?.regime ?? 'sideways';
   const regimeMeta = REGIME_LABELS[regime] ?? { label: regime, tone: 'badge-sideways' };
   const stepIdx = safeNum(telemetry?.step_idx ?? health?.step_idx, 0);
@@ -43,6 +48,14 @@ export function HeaderBar({ telemetry, health, wsStatus, onTogglePause }: Header
 
       <div className="header-meta">
         <span className="pill pill-symbol">{symbol}</span>
+        {curriculum.length > 1 && (
+          <span
+            className="pill pill-curriculum"
+            title={`Curriculum multi-asset attivo (${curriculum.join(' → ')}) · ${assetSwitches} rotazioni`}
+          >
+            Multi-Asset ({curriculum.length}) · {assetSwitches} switch
+          </span>
+        )}
         <span className={`pill ${regimeMeta.tone}`}>{regimeMeta.label}</span>
         <span className="pill pill-neutral">Feed: {dataMode}</span>
         <span className="pill pill-mono">Step #{stepIdx.toLocaleString()}</span>

@@ -96,6 +96,7 @@ export interface TradeEvent {
   step_idx: number;
   ts_ms: number;
   bot_id: string;
+  symbol?: string;
   event_type: string;
   side: number;
   qty: number;
@@ -133,6 +134,8 @@ export interface ArenaTelemetry {
   steps_executed: number;
   ts_ms: number;
   symbol: string;
+  curriculum_symbols?: string[];
+  asset_switches_total?: number;
   regime: RegimeTag | string;
   candle: CandleBar | null;
   recent_candles?: CandleBar[];
@@ -175,6 +178,8 @@ export interface HealthResponse {
   compute_mode: 'headless_turbo' | 'live_stream';
   device: string;
   symbol: string;
+  curriculum_symbols?: string[];
+  asset_switches_total?: number;
   data_mode: DataMode;
   ws_hz: number;
   ws_clients: number;
@@ -220,4 +225,109 @@ export interface FinalistSummary {
   dsr: number;
   bundle_dir: string;
   validation_report: Record<string, unknown>;
+}
+
+export interface CheckpointSummary {
+  name: string;
+  filename: string;
+  path: string;
+  created_at: string;
+  size_bytes: number;
+  feature_schema_hash: string;
+  schema_compatible?: boolean;
+  steps_executed: number;
+  symbol: string;
+  curriculum_symbols?: string[];
+  population_size: number;
+  mature_count: number;
+  mean_equity: number;
+  max_equity: number;
+  births_total: number;
+  deaths_total: number;
+  cryobank_archived: number;
+}
+
+export interface FitnessBreakdown {
+  score: number;
+  sortino: number;
+  calmar: number;
+  profit_factor: number;
+  max_drawdown: number;
+  lcb_factor: number;
+  shrinkage: number;
+  bloat_penalty: number;
+  closed_trades: number;
+}
+
+export interface BotTradeStats {
+  closed_trades: number;
+  window_trades: number;
+  win_count: number;
+  loss_count: number;
+  win_rate: number;
+  avg_return_pct: number;
+  best_return_pct: number;
+  worst_return_pct: number;
+  realized_pnl_recent: number;
+}
+
+export interface GenomeTopFeature {
+  name: string;
+  lag: number;
+  weight: number;
+  importance: number;
+  role: string;
+}
+
+export interface GenomeExpression {
+  label: string;
+  formula: string;
+}
+
+export interface GenomeExplanation {
+  breed: string;
+  summary: string;
+  timing: {
+    cooldown_candles: number;
+    min_hold_candles: number;
+    max_hold_candles: number;
+  };
+  architecture_stats: Record<string, unknown>;
+  top_features: GenomeTopFeature[];
+  expressions: GenomeExpression[];
+}
+
+export interface BotDetailResponse {
+  bot_id: string;
+  slot_idx: number;
+  breed: string;
+  genome_hash: string;
+  generation: number;
+  parent_ids: string[];
+  birth_step: number;
+  age_candles: number;
+  mature: boolean;
+  symbol: string;
+  account: {
+    equity: number;
+    wallet_balance: number;
+    peak_equity: number;
+    unrealized_pnl: number;
+    position_side: number;
+    position_qty: number;
+    entry_price: number;
+    sl_price: number | null;
+    tp_price: number | null;
+    liq_price: number | null;
+    hold_candles: number;
+    cooldown_remaining: number;
+    inactive_candles: number;
+    total_trades: number;
+    closed_trades: number;
+  };
+  fitness_breakdown: FitnessBreakdown;
+  trade_stats: BotTradeStats;
+  equity_history: number[];
+  recent_trades: TradeEvent[];
+  explanation: GenomeExplanation;
 }

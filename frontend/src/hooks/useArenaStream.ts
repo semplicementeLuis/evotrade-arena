@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ArenaTelemetry,
+  BotDetailResponse,
   CandleBar,
+  CheckpointSummary,
   ControlsState,
   FinalistSummary,
   HealthResponse,
@@ -76,6 +78,9 @@ export function useArenaStream() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
   const [finalists, setFinalists] = useState<FinalistSummary[]>([]);
+  const [checkpoints, setCheckpoints] = useState<CheckpointSummary[]>([]);
+  const [checkpointBusy, setCheckpointBusy] = useState<boolean>(false);
+  const [checkpointNotice, setCheckpointNotice] = useState<string | null>(null);
   const [validationStatus, setValidationStatus] = useState<ValidationStatusResponse>({
     status: 'idle',
     started_at: null,
@@ -111,6 +116,18 @@ export function useArenaStream() {
     }
   }, []);
 
+  const refreshCheckpoints = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/checkpoints');
+      if (resp.ok) {
+        const data = (await resp.json()) as CheckpointSummary[];
+        setCheckpoints(data);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const refreshValidationStatus = useCallback(async () => {
     try {
       const resp = await fetch('/api/validation/status');
@@ -139,19 +156,13 @@ export function useArenaStream() {
         return { ...prev, ...payload };
       });
 
-      const incomingCandles: CandleBar[] = [];
       if (Array.isArray(payload.recent_candles)) {
-        incomingCandles.push(...payload.recent_candles);
-      }
-      if (payload.candle) {
-        incomingCandles.push(payload.candle);
-      }
-      if (incomingCandles.length > 0) {
-        setCandles((prev) =>
-          frameType === 'snapshot' && Array.isArray(payload.recent_candles)
-            ? mergeCandles([], incomingCandles)
-            : mergeCandles(prev, incomingCandles),
-        );
+        const incoming = payload.candle
+          ? [...payload.recent_candles, payload.candle]
+          : payload.recent_candles;
+        setCandles(mergeCandles([], incoming));
+      } else if (payload.candle) {
+        setCandles((prev) => mergeCandles(prev, [payload.candle as CandleBar]));
       }
     },
     [],
@@ -169,6 +180,7 @@ export function useArenaStream() {
           fetch('/api/state'),
           refreshHealth(),
           refreshFinalists(),
+          refreshCheckpoints(),
           refreshValidationStatus(),
         ]);
         if (!cancelled && stateResp.ok) {
@@ -240,7 +252,13 @@ export function useArenaStream() {
         ws.close();
       }
     };
-  }, [applyFramePayload, refreshFinalists, refreshHealth, refreshValidationStatus]);
+  }, [
+    applyFramePayload,
+    refreshCheckpoints,
+    refreshFinalists,
+    refreshHealth,
+    refreshValidationStatus,
+  ]);
 
   useEffect(() => {
     if (validationStatus.status !== 'running') {
@@ -322,13 +340,17 @@ export function useArenaStream() {
   );
 
   const triggerValidation = useCallback(
-    async (opts?: { candidate_limit?: number; validation_bars?: number }) => {
+    async (opts?: { candidate_limit?: number; validation_bars?: number; bot_id?: string }) => {
       setControlError(null);
       try {
-        const status = await postJson<ValidationStatusResponse>('/api/validation/run', {
+        const body: Record<string, unknown> = {
           candidate_limit: opts?.candidate_limit ?? 6,
           validation_bars: opts?.validation_bars ?? 2400,
-        });
+        };
+        if (opts?.bot_id) {
+          body.bot_id = opts.bot_id;
+        }
+        const status = await postJson<ValidationStatusResponse>('/api/validation/run', body);
         setValidationStatus(status);
       } catch (err) {
         setControlError(err instanceof Error ? err.message : 'Failed to start validation');
@@ -337,12 +359,74 @@ export function useArenaStream() {
     [],
   );
 
+  const saveCheckpoint = useCallback(
+    async (name?: string) => {
+      setControlError(null);
+      setCheckpointNotice(null);
+      setCheckpointBusy(true);
+      try {
+        const body: Record<string, unknown> = {};
+        if (name && name.trim()) {
+          body.name = name.trim();
+        }
+        const res = await postJson<{ checkpoint: CheckpointSummary }>('/api/checkpoints/save', body);
+        setCheckpointNotice(`Checkpoint salvato: ${res.checkpoint.filename}`);
+        await refreshCheckpoints();
+      } catch (err) {
+        setControlError(err instanceof Error ? err.message : 'Errore salvataggio checkpoint');
+      } finally {
+        setCheckpointBusy(false);
+      }
+    },
+    [refreshCheckpoints],
+  );
+
+  const loadCheckpoint = useCallback(
+    async (filename: string) => {
+      setControlError(null);
+      setCheckpointNotice(null);
+      setCheckpointBusy(true);
+      try {
+        const res = await postJson<{ checkpoint: CheckpointSummary }>('/api/checkpoints/load', {
+          filename,
+        });
+        setCheckpointNotice(
+          `Ripristinato ${res.checkpoint.name} (step #${res.checkpoint.steps_executed})`,
+        );
+        const stateResp = await fetch('/api/state');
+        if (stateResp.ok) {
+          const stateData = (await stateResp.json()) as ArenaTelemetry;
+          applyFramePayload('snapshot', stateData);
+        }
+        await Promise.all([refreshHealth(), refreshCheckpoints()]);
+      } catch (err) {
+        setControlError(err instanceof Error ? err.message : 'Errore ripristino checkpoint');
+      } finally {
+        setCheckpointBusy(false);
+      }
+    },
+    [applyFramePayload, refreshCheckpoints, refreshHealth],
+  );
+
+  const fetchBotDetail = useCallback(async (botId: string): Promise<BotDetailResponse | null> => {
+    try {
+      const resp = await fetch(`/api/bots/${encodeURIComponent(botId)}`);
+      if (!resp.ok) return null;
+      return (await resp.json()) as BotDetailResponse;
+    } catch {
+      return null;
+    }
+  }, []);
+
   return {
     telemetry,
     candles,
     health,
     wsStatus,
     finalists,
+    checkpoints,
+    checkpointBusy,
+    checkpointNotice,
     validationStatus,
     controlError,
     clearControlError: () => setControlError(null),
@@ -352,5 +436,9 @@ export function useArenaStream() {
     setSyntheticParams,
     triggerValidation,
     refreshFinalists,
+    refreshCheckpoints,
+    saveCheckpoint,
+    loadCheckpoint,
+    fetchBotDetail,
   };
 }

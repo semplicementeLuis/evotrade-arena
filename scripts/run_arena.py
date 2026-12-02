@@ -79,6 +79,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable offline fixture fallback without remote network calls.",
     )
     parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Path to a saved checkpoint (.json.gz/.json) to resume evolution from.",
+    )
+    parser.add_argument(
+        "--save-checkpoint",
+        type=Path,
+        default=None,
+        help="Save a checkpoint at the end of a headless_turbo run (file or directory).",
+    )
+    parser.add_argument(
+        "--auto-checkpoint-steps",
+        type=int,
+        default=None,
+        help="Automatically save a rolling checkpoint every N steps (0 disables).",
+    )
+    parser.add_argument(
+        "--curriculum-symbols",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated symbols for multi-asset curriculum "
+            "(e.g. BTC/USDT,ETH/USDT,SOL/USDT)."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print headless_turbo run summary as JSON.",
@@ -97,6 +124,10 @@ def run_arena(
     seed: int | None = None,
     ws_hz: float | None = None,
     offline: bool = False,
+    resume_path: Path | str | None = None,
+    save_checkpoint_path: Path | str | None = None,
+    auto_checkpoint_steps: int | None = None,
+    curriculum_symbols: str | None = None,
     json_output: bool = False,
 ) -> int:
     """Execute EvoTrade Arena in headless_turbo or live_stream mode."""
@@ -115,6 +146,14 @@ def run_arena(
         overrides["server.port"] = int(port)
     if ws_hz is not None:
         overrides["server.ws_hz"] = float(ws_hz)
+    if auto_checkpoint_steps is not None:
+        overrides["server.auto_checkpoint_steps"] = int(auto_checkpoint_steps)
+    if curriculum_symbols:
+        syms = [s.strip() for s in curriculum_symbols.split(",") if s.strip()]
+        if syms:
+            overrides["data.curriculum_symbols"] = syms
+            overrides["data.symbol"] = syms[0]
+            overrides["sim.symbol"] = syms[0]
 
     resolved_path: Path | None
     if config_path is not None:
@@ -140,6 +179,8 @@ def run_arena(
             device=cfg.server.device,
             feed=feed,
         )
+        if resume_path is not None:
+            runner.load_checkpoint(resume_path)
         t0 = time.perf_counter()
         exhausted = False
         for _ in range(eff_steps):
@@ -149,11 +190,15 @@ def run_arena(
                 exhausted = True
                 break
         elapsed_sec = max(1e-9, time.perf_counter() - t0)
+        saved_ckpt: dict[str, Any] | None = None
+        if save_checkpoint_path is not None:
+            saved_ckpt = runner.save_checkpoint(save_checkpoint_path)
         tel = runner.get_telemetry()
         vitals = tel.get("vital_stats", {})
-        summary = {
+        summary: dict[str, Any] = {
             "mode": "headless_turbo",
-            "symbol": cfg.sim.symbol,
+            "symbol": str(tel.get("symbol", cfg.sim.symbol)),
+            "curriculum_symbols": list(tel.get("curriculum_symbols", [cfg.sim.symbol])),
             "device": str(runner.device),
             "steps_executed": int(tel.get("steps_executed", 0)),
             "exhausted": exhausted,
@@ -166,6 +211,8 @@ def run_arena(
             "births_total": int(tel.get("births_total", 0)),
             "deaths_total": int(tel.get("deaths_total", 0)),
         }
+        if saved_ckpt is not None:
+            summary["checkpoint"] = saved_ckpt
         if json_output:
             print(json.dumps(summary, indent=2))
         else:
@@ -181,9 +228,21 @@ def run_arena(
 
     from evotrade.dashboard.app import create_app
 
+    injected_runner: ArenaRunner | None = None
+    if resume_path is not None:
+        feed = MarketDataFeed.from_config(cfg, seed=cfg.seed)
+        injected_runner = ArenaRunner(
+            config=cfg,
+            seed=cfg.seed,
+            device=cfg.server.device,
+            feed=feed,
+        )
+        injected_runner.load_checkpoint(resume_path)
+
     app = create_app(
         config=cfg,
         offline=offline,
+        runner=injected_runner,
         ws_hz=ws_hz,
     )
     uvicorn.run(
@@ -210,6 +269,10 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             ws_hz=args.ws_hz,
             offline=args.offline,
+            resume_path=args.resume,
+            save_checkpoint_path=args.save_checkpoint,
+            auto_checkpoint_steps=args.auto_checkpoint_steps,
+            curriculum_symbols=args.curriculum_symbols,
             json_output=args.json,
         )
     except FileNotFoundError as exc:

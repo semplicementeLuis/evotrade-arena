@@ -16,6 +16,12 @@ from evotrade.breeds.genome_ops import genome_hash
 from evotrade.breeds.registry import create_agent
 from evotrade.core.config import ArenaConfig, SyntheticParamsConfig
 from evotrade.core.interfaces import BaseAgent
+from evotrade.ecology.checkpoint import (
+    list_checkpoints as list_saved_checkpoints,
+)
+from evotrade.ecology.checkpoint import (
+    sanitize_checkpoint_name,
+)
 from evotrade.ecology.runner import ArenaRunner
 from evotrade.export.exporter import list_exported_finalists, select_and_export_finalists
 from evotrade.features.schema import FEATURE_SCHEMA_HASH
@@ -71,6 +77,7 @@ class DashboardController:
         offline: bool = False,
         runner: ArenaRunner | None = None,
         export_dir: Path | str = "exports/finalists",
+        checkpoint_dir: Path | str | None = None,
         auto_step: bool = True,
         max_candle_history: int = 500,
     ) -> None:
@@ -84,6 +91,9 @@ class DashboardController:
 
         self.offline = bool(offline)
         self.export_dir = Path(export_dir)
+        self.checkpoint_dir = Path(
+            checkpoint_dir if checkpoint_dir is not None else self.config.server.checkpoint_dir
+        )
         self.auto_step = bool(auto_step)
         self.runner = runner if runner is not None else ArenaRunner(config=self.config)
 
@@ -93,6 +103,7 @@ class DashboardController:
         self._validation_lock = threading.RLock()
 
         self._candles: deque[dict[str, Any]] = deque(maxlen=max(32, int(max_candle_history)))
+        self._last_candle_symbol: str = self.runner.active_symbol
         self._synthetic_params: SyntheticParamsConfig = self.config.data.synthetic.model_copy(
             deep=True
         )
@@ -150,9 +161,19 @@ class DashboardController:
                 self._publish_control_patch(include_synthetic=False)
                 return None
         candle = tel.get("candle")
+        step_sym = str(tel.get("symbol", self._last_candle_symbol))
         if isinstance(candle, dict):
+            switched = False
             with self._candles_lock:
+                if step_sym != self._last_candle_symbol:
+                    self._candles.clear()
+                    self._last_candle_symbol = step_sym
+                    switched = True
                 self._candles.append(copy.deepcopy(candle))
+            if switched:
+                self.runner.telemetry_buffer.publish_patch(
+                    {"recent_candles": self.get_recent_candles()}
+                )
         return tel
 
     def _step_loop(self) -> None:
@@ -247,7 +268,9 @@ class DashboardController:
                 "speed_multiplier": float(ctrl["speed_multiplier"]),
                 "compute_mode": self.config.server.compute_mode,
                 "device": str(self.runner.device),
-                "symbol": self.config.sim.symbol,
+                "symbol": self.runner.active_symbol,
+                "curriculum_symbols": list(self.runner.curriculum_symbols),
+                "asset_switches_total": int(self.runner._asset_switches_total),
                 "data_mode": self.config.data.mode,
                 "ws_hz": float(self.config.server.ws_hz),
                 "ws_clients": self.ws_clients,
@@ -308,6 +331,61 @@ class DashboardController:
         )
         return out
 
+    def get_bot_detail(self, bot_id: str) -> dict[str, Any] | None:
+        """Return detailed analytics, fitness breakdown, trades, and genome explanation."""
+        with self._step_lock:
+            detail = self.runner.inspect_bot(bot_id)
+        if detail is None:
+            return None
+        out: dict[str, Any] = sanitize_telemetry_json(detail)
+        return out
+
+    def list_checkpoints(self) -> list[dict[str, Any]]:
+        """List saved EvoTrade Arena ecosystem checkpoints in checkpoint_dir."""
+        out: list[dict[str, Any]] = sanitize_telemetry_json(
+            list_saved_checkpoints(self.checkpoint_dir)
+        )
+        return out
+
+    def save_checkpoint(self, name: str | None = None) -> dict[str, Any]:
+        """Atomically save a full arena checkpoint under checkpoint_dir."""
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        with self._step_lock:
+            if name:
+                safe_stem = sanitize_checkpoint_name(name)
+                target = self.checkpoint_dir / f"{safe_stem}.json.gz"
+                meta = self.runner.save_checkpoint(target, name=safe_stem)
+            else:
+                meta = self.runner.save_checkpoint(self.checkpoint_dir)
+        out: dict[str, Any] = sanitize_telemetry_json(meta)
+        return out
+
+    def load_checkpoint(self, filename: str) -> dict[str, Any]:
+        """Restore the running arena from a checkpoint file inside checkpoint_dir."""
+        clean_name = Path(filename).name
+        if not clean_name or clean_name != filename or clean_name.startswith("."):
+            raise ValueError(f"Invalid checkpoint filename: {filename!r}")
+        ckpt_root = self.checkpoint_dir.resolve()
+        candidate = (ckpt_root / clean_name).resolve()
+        if not candidate.is_relative_to(ckpt_root) or not candidate.is_file():
+            raise FileNotFoundError(f"Checkpoint not found: {clean_name}")
+
+        with self._step_lock:
+            meta = self.runner.load_checkpoint(candidate)
+            self._exhausted = False
+            with self._candles_lock:
+                self._candles.clear()
+                self._last_candle_symbol = self.runner.active_symbol
+            self.runner.telemetry_buffer.publish_patch(
+                {
+                    "recent_candles": [],
+                    "exhausted": False,
+                    "controls": self.runner.control_state.to_dict(),
+                }
+            )
+        out: dict[str, Any] = sanitize_telemetry_json(meta)
+        return out
+
     def set_paused(self, paused: bool) -> dict[str, Any]:
         """Pause or resume live simulation stepping."""
         with self._step_lock:
@@ -365,7 +443,18 @@ class DashboardController:
 
         return {"status": "ok", "synthetic_params": syn_dump}
 
-    def _collect_candidates_locked(self, limit: int) -> tuple[list[BaseAgent], int, int]:
+    def _collect_candidates_locked(
+        self,
+        limit: int,
+        bot_id: str | None = None,
+    ) -> tuple[list[BaseAgent], int, int]:
+        if bot_id:
+            target = self.runner.population.get_bot_by_id(bot_id)
+            if target is not None:
+                n_trials = max(1, int(self.runner.population.births_total), 1)
+                return [target.agent], n_trials, self.runner.seed
+            raise ValueError(f"Bot {bot_id!r} not found in living population")
+
         seen_hashes: set[str] = set()
         candidates: list[BaseAgent] = []
 
@@ -434,7 +523,8 @@ class DashboardController:
         try:
             with self._step_lock:
                 candidates, n_trials, eff_seed = self._collect_candidates_locked(
-                    limit=req.candidate_limit
+                    limit=req.candidate_limit,
+                    bot_id=req.bot_id,
                 )
 
             eff_offline = self.offline if req.offline is None else bool(req.offline)

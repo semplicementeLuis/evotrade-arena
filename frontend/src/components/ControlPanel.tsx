@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, Sliders } from 'lucide-react';
-import type { ControlsState, DataMode, SyntheticParamsState } from '../types/telemetry';
+import { AlertCircle, FolderOpen, Save, Sliders } from 'lucide-react';
+import type {
+  CheckpointSummary,
+  ControlsState,
+  DataMode,
+  SyntheticParamsState,
+} from '../types/telemetry';
 import { formatFixed, safeNum } from '../utils/format';
 
 interface ControlPanelProps {
@@ -8,6 +13,9 @@ interface ControlPanelProps {
   syntheticParams: SyntheticParamsState | undefined;
   dataMode: DataMode;
   controlError: string | null;
+  checkpoints: CheckpointSummary[];
+  checkpointBusy: boolean;
+  checkpointNotice: string | null;
   onClearError: () => void;
   onSetPaused: (paused: boolean) => void;
   onSetSpeed: (speed: number) => void;
@@ -17,6 +25,8 @@ interface ControlPanelProps {
     crossover_rate?: number;
   }) => void;
   onSetSynthetic: (params: Partial<SyntheticParamsState>) => void;
+  onSaveCheckpoint: (name?: string) => void;
+  onLoadCheckpoint: (filename: string) => void;
 }
 
 const SPEED_PRESETS = [0.5, 1.0, 2.0, 5.0, 10.0];
@@ -26,13 +36,19 @@ export function ControlPanel({
   syntheticParams,
   dataMode,
   controlError,
+  checkpoints,
+  checkpointBusy,
+  checkpointNotice,
   onClearError,
   onSetPaused,
   onSetSpeed,
   onSetMutation,
   onSetSynthetic,
+  onSaveCheckpoint,
+  onLoadCheckpoint,
 }: ControlPanelProps) {
   const paused = controls?.paused ?? false;
+  const [ckptName, setCkptName] = useState<string>('');
   const [speedDraft, setSpeedDraft] = useState<number>(safeNum(controls?.speed_multiplier, 1.0));
   const [smallMut, setSmallMut] = useState<number>(safeNum(controls?.small_mutation_rate, 0.8));
   const [largeMut, setLargeMut] = useState<number>(safeNum(controls?.large_mutation_rate, 0.12));
@@ -275,6 +291,66 @@ export function ControlPanel({
             onKeyUp={() => onSetSynthetic({ spread_scale: spreadScale })}
           />
         </div>
+      </div>
+
+      <div className="control-group">
+        <h3>Checkpoint &amp; Ripristino Ecosistema</h3>
+        <div className="checkpoint-save-row">
+          <input
+            type="text"
+            className="checkpoint-input"
+            placeholder="Nome opzionale (es. run_btc_v1)"
+            aria-label="Nome del checkpoint"
+            value={ckptName}
+            maxLength={64}
+            onChange={(e) => setCkptName(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn-action"
+            disabled={checkpointBusy}
+            onClick={() => {
+              onSaveCheckpoint(ckptName || undefined);
+              setCkptName('');
+            }}
+          >
+            <Save size={14} aria-hidden="true" />
+            <span>{checkpointBusy ? '...' : 'Salva'}</span>
+          </button>
+        </div>
+
+        {checkpointNotice && (
+          <p className="checkpoint-notice" role="status">
+            {checkpointNotice}
+          </p>
+        )}
+
+        {checkpoints.length === 0 ? (
+          <p className="panel-sub">Nessun checkpoint salvato ancora.</p>
+        ) : (
+          <ul className="checkpoint-list">
+            {checkpoints.slice(0, 5).map((ckpt) => (
+              <li key={ckpt.filename} className="checkpoint-item">
+                <div className="checkpoint-meta">
+                  <strong className="mono-cell">{ckpt.name}</strong>
+                  <span>
+                    #{ckpt.steps_executed} · {ckpt.symbol} · {ckpt.mature_count} mat · Cryo{' '}
+                    {ckpt.cryobank_archived}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-chip"
+                  disabled={checkpointBusy || ckpt.schema_compatible === false}
+                  onClick={() => onLoadCheckpoint(ckpt.filename)}
+                >
+                  <FolderOpen size={12} aria-hidden="true" />
+                  <span>Carica</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
     </section>
   );

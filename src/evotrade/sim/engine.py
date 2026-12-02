@@ -989,6 +989,140 @@ class BatchedSimulatorEngine:
         """Initialize causal ATR using candle 0 BEFORE any decision."""
         return self._vol_estimator.update(initial_candle)
 
+    def switch_asset(
+        self,
+        new_constraints: PairConstraints,
+        close_price: float,
+        step_idx: int,
+        ts_ms: int,
+        bot_ids: Sequence[str] | None = None,
+    ) -> list[StepExecutionReport]:
+        """Mark-to-market flatten open positions cleanly and switch symbol constraints.
+
+        Used by multi-asset curriculum training so bots never experience artificial price
+        jumps between assets (e.g., BTC -> SOL) while preserving earned wallet balances.
+        """
+        B = self.batch_size
+        reports: list[StepExecutionReport] = []
+        px = float(close_price)
+        for i in range(B):
+            bid = bot_ids[i] if bot_ids is not None else f"bot_{i}"
+            events: list[TradeEvent] = []
+            closed_returns: list[float] = []
+            if not self.liquidated[i] and self.position_side[i] != 0 and self.position_qty[i] > 0.0:
+                side_int = int(self.position_side[i])
+                qty = float(self.position_qty[i])
+                entry = float(self.entry_price[i])
+                gross_pnl = float(side_int) * qty * (px - entry)
+                prev_wb = float(self.wallet_balance[i])
+                entry_wb = max(float(self.entry_wallet_balance[i]), 1e-8)
+                new_wb = max(0.0, prev_wb + gross_pnl)
+                ret_pct = (new_wb - entry_wb) / entry_wb
+                self.wallet_balance[i] = new_wb
+                self.equity[i] = new_wb
+                if new_wb > self.peak_equity[i]:
+                    self.peak_equity[i] = new_wb
+                self.position_side[i] = 0
+                self.position_qty[i] = 0.0
+                self.entry_price[i] = 0.0
+                self.sl_price[i] = np.nan
+                self.tp_price[i] = np.nan
+                self.liq_price[i] = np.nan
+                self.hold_candles[i] = 0
+                self.total_trades[i] += 1
+                self.entry_wallet_balance[i] = new_wb
+                if new_wb <= 0.0:
+                    self.liquidated[i] = True
+                closed_returns.append(float(ret_pct))
+                events.append(
+                    TradeEvent(
+                        step_idx=int(step_idx),
+                        ts_ms=int(ts_ms),
+                        bot_id=bid,
+                        bot_idx=i,
+                        event_type="close",
+                        side=PositionSide(side_int),
+                        order_type=OrderType.MARKET,
+                        qty=qty,
+                        price=px,
+                        fee_paid=0.0,
+                        slippage_cost=0.0,
+                        funding_delta=0.0,
+                        realized_pnl=float(gross_pnl),
+                        return_pct=float(ret_pct),
+                        is_maker=False,
+                    )
+                )
+            reports.append(
+                StepExecutionReport(
+                    step_idx=int(step_idx),
+                    ts_ms=int(ts_ms),
+                    funding_applied=0.0,
+                    events=tuple(events),
+                    closed_trade_returns=tuple(closed_returns),
+                    equity_after=float(self.equity[i]),
+                    wallet_balance_after=float(self.wallet_balance[i]),
+                    liquidated=bool(self.liquidated[i]),
+                )
+            )
+
+        self.constraints = new_constraints
+        self.max_leverage = clamp_leverage(self.max_leverage, new_constraints)
+        self._vol_estimator.reset()
+        return reports
+
+    def get_state(self) -> dict[str, object]:
+        """Serialize batched simulator arrays and volatility estimator for checkpointing."""
+        return {
+            "batch_size": self.batch_size,
+            "initial_capital": self.initial_capital,
+            "max_leverage": self.max_leverage,
+            "symbol": self.constraints.symbol,
+            "vol_estimator": self._vol_estimator.get_state(),
+            "wallet_balance": self.wallet_balance.tolist(),
+            "equity": self.equity.tolist(),
+            "peak_equity": self.peak_equity.tolist(),
+            "entry_wallet_balance": self.entry_wallet_balance.tolist(),
+            "position_side": self.position_side.tolist(),
+            "position_qty": self.position_qty.tolist(),
+            "entry_price": self.entry_price.tolist(),
+            "sl_price": [None if np.isnan(x) else float(x) for x in self.sl_price],
+            "tp_price": [None if np.isnan(x) else float(x) for x in self.tp_price],
+            "liq_price": [None if np.isnan(x) else float(x) for x in self.liq_price],
+            "hold_candles": self.hold_candles.tolist(),
+            "cooldown_remaining": self.cooldown_remaining.tolist(),
+            "total_trades": self.total_trades.tolist(),
+            "inactive_candles": self.inactive_candles.tolist(),
+            "liquidated": self.liquidated.tolist(),
+        }
+
+    def set_state(self, state: dict[str, object]) -> None:
+        """Restore batched simulator arrays and volatility estimator from a checkpoint."""
+        vol_state = state.get("vol_estimator")
+        if isinstance(vol_state, dict):
+            self._vol_estimator.set_state(vol_state)
+
+        def _f64_opt(key: str) -> np.ndarray:
+            raw = state[key]
+            assert isinstance(raw, list)
+            return np.array([np.nan if v is None else float(v) for v in raw], dtype=np.float64)
+
+        self.wallet_balance = np.asarray(state["wallet_balance"], dtype=np.float64)
+        self.equity = np.asarray(state["equity"], dtype=np.float64)
+        self.peak_equity = np.asarray(state["peak_equity"], dtype=np.float64)
+        self.entry_wallet_balance = np.asarray(state["entry_wallet_balance"], dtype=np.float64)
+        self.position_side = np.asarray(state["position_side"], dtype=np.int8)
+        self.position_qty = np.asarray(state["position_qty"], dtype=np.float64)
+        self.entry_price = np.asarray(state["entry_price"], dtype=np.float64)
+        self.sl_price = _f64_opt("sl_price")
+        self.tp_price = _f64_opt("tp_price")
+        self.liq_price = _f64_opt("liq_price")
+        self.hold_candles = np.asarray(state["hold_candles"], dtype=np.int32)
+        self.cooldown_remaining = np.asarray(state["cooldown_remaining"], dtype=np.int32)
+        self.total_trades = np.asarray(state["total_trades"], dtype=np.int32)
+        self.inactive_candles = np.asarray(state["inactive_candles"], dtype=np.int32)
+        self.liquidated = np.asarray(state["liquidated"], dtype=bool)
+
     def reset_slots(
         self,
         slot_indices: Sequence[int] | np.ndarray,

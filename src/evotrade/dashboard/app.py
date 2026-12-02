@@ -21,6 +21,8 @@ from evotrade.ecology.runner import ArenaRunner
 
 from .controller import DashboardController, UnsupportedModeError, sanitize_telemetry_json
 from .schemas import (
+    CheckpointLoadRequest,
+    CheckpointSaveRequest,
     HealthResponse,
     MutationControlRequest,
     PauseControlRequest,
@@ -74,6 +76,7 @@ def create_app(
     offline: bool = False,
     runner: ArenaRunner | None = None,
     export_dir: Path | str = "exports/finalists",
+    checkpoint_dir: Path | str | None = None,
     auto_step: bool = True,
     ws_hz: float | None = None,
 ) -> FastAPI:
@@ -83,6 +86,7 @@ def create_app(
         offline=offline,
         runner=runner,
         export_dir=export_dir,
+        checkpoint_dir=checkpoint_dir,
         auto_step=auto_step,
     )
     eff_ws_hz = _clamp_ws_hz(ws_hz, controller.config)
@@ -155,6 +159,38 @@ def create_app(
     def api_finalists() -> list[dict[str, Any]]:
         res: list[dict[str, Any]] = _sanitize_json_value(controller.get_finalists())
         return res
+
+    @app.get("/api/bots/{bot_id}")
+    def api_bot_detail(bot_id: str) -> JSONResponse:
+        detail = controller.get_bot_detail(bot_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Bot {bot_id!r} not found")
+        sanitized = _sanitize_json_value(detail)
+        return JSONResponse(content=json.loads(json.dumps(sanitized, allow_nan=False)))
+
+    @app.get("/api/checkpoints")
+    def api_checkpoints_list() -> list[dict[str, Any]]:
+        res: list[dict[str, Any]] = _sanitize_json_value(controller.list_checkpoints())
+        return res
+
+    @app.post("/api/checkpoints/save")
+    def api_checkpoints_save(body: CheckpointSaveRequest | None = None) -> dict[str, Any]:
+        req = body if body is not None else CheckpointSaveRequest()
+        try:
+            saved = controller.save_checkpoint(name=req.name)
+            return {"status": "ok", "checkpoint": _sanitize_json_value(saved)}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/checkpoints/load")
+    def api_checkpoints_load(body: CheckpointLoadRequest) -> dict[str, Any]:
+        try:
+            loaded = controller.load_checkpoint(body.filename)
+            return {"status": "ok", "checkpoint": _sanitize_json_value(loaded)}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/control/pause")
     def api_control_pause(body: PauseControlRequest) -> dict[str, Any]:

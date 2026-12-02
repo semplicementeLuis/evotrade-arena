@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { BotInspectorDialog } from './components/BotInspectorDialog';
 import { CandlestickPanel } from './components/CandlestickPanel';
 import { ControlPanel } from './components/ControlPanel';
 import { EcologyTabs } from './components/EcologyTabs';
@@ -7,6 +8,7 @@ import { HeaderBar } from './components/HeaderBar';
 import { KpiStrip } from './components/KpiStrip';
 import { LeaderboardTable } from './components/LeaderboardTable';
 import { useArenaStream } from './hooks/useArenaStream';
+import type { BotDetailResponse } from './types/telemetry';
 
 export function App() {
   const {
@@ -15,6 +17,9 @@ export function App() {
     health,
     wsStatus,
     finalists,
+    checkpoints,
+    checkpointBusy,
+    checkpointNotice,
     validationStatus,
     controlError,
     clearControlError,
@@ -24,10 +29,63 @@ export function App() {
     setSyntheticParams,
     triggerValidation,
     refreshFinalists,
+    saveCheckpoint,
+    loadCheckpoint,
+    fetchBotDetail,
   } = useArenaStream();
 
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
+  const [focusedBotDetail, setFocusedBotDetail] = useState<BotDetailResponse | null>(null);
+  const [inspectedBotId, setInspectedBotId] = useState<string | null>(null);
+  const [inspectedDetail, setInspectedDetail] = useState<BotDetailResponse | null>(null);
+  const [inspectorLoading, setInspectorLoading] = useState<boolean>(false);
+
   const dataMode = telemetry?.data_mode ?? health?.data_mode ?? 'hybrid';
+
+  // Keep dedicated trade history synced for the bot currently focused on the chart
+  useEffect(() => {
+    if (!selectedBotId) {
+      setFocusedBotDetail(null);
+      return;
+    }
+    let cancelled = false;
+    const loadFocused = async () => {
+      const detail = await fetchBotDetail(selectedBotId);
+      if (!cancelled) {
+        setFocusedBotDetail(detail);
+      }
+    };
+    void loadFocused();
+    const timer = window.setInterval(() => {
+      void loadFocused();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedBotId, fetchBotDetail]);
+
+  const loadInspectedBot = useCallback(
+    async (botId: string) => {
+      setInspectorLoading(true);
+      const detail = await fetchBotDetail(botId);
+      setInspectedDetail(detail);
+      setInspectorLoading(false);
+    },
+    [fetchBotDetail],
+  );
+
+  useEffect(() => {
+    if (!inspectedBotId) {
+      setInspectedDetail(null);
+      return;
+    }
+    void loadInspectedBot(inspectedBotId);
+  }, [inspectedBotId, loadInspectedBot]);
+
+  const handleCloseInspector = useCallback(() => {
+    setInspectedBotId(null);
+  }, []);
 
   return (
     <div className="arena-shell">
@@ -48,10 +106,12 @@ export function App() {
             <CandlestickPanel
               candles={candles}
               recentTrades={telemetry?.recent_trades ?? []}
+              focusedBotTrades={focusedBotDetail?.recent_trades}
               leaderboard={telemetry?.leaderboard ?? []}
               allBots={telemetry?.bots ?? []}
               selectedBotId={selectedBotId}
               onSelectBotId={setSelectedBotId}
+              onInspectBotId={(id) => setInspectedBotId(id)}
             />
             <EquityCurvesPanel curves={telemetry?.equity_curves ?? []} />
           </div>
@@ -62,6 +122,9 @@ export function App() {
               syntheticParams={telemetry?.synthetic_params ?? health?.synthetic_params}
               dataMode={dataMode}
               controlError={controlError}
+              checkpoints={checkpoints}
+              checkpointBusy={checkpointBusy}
+              checkpointNotice={checkpointNotice}
               onClearError={clearControlError}
               onSetPaused={(paused) => {
                 void setPaused(paused);
@@ -75,6 +138,12 @@ export function App() {
               onSetSynthetic={(params) => {
                 void setSyntheticParams(params);
               }}
+              onSaveCheckpoint={(name) => {
+                void saveCheckpoint(name);
+              }}
+              onLoadCheckpoint={(filename) => {
+                void loadCheckpoint(filename);
+              }}
             />
           </aside>
         </div>
@@ -85,6 +154,7 @@ export function App() {
           breedCounts={telemetry?.breed_counts ?? {}}
           selectedBotId={selectedBotId}
           onSelectBotId={setSelectedBotId}
+          onInspectBotId={(id) => setInspectedBotId(id)}
         />
 
         <EcologyTabs
@@ -102,6 +172,22 @@ export function App() {
           }}
         />
       </main>
+
+      <BotInspectorDialog
+        botId={inspectedBotId}
+        detail={inspectedDetail}
+        loading={inspectorLoading}
+        onClose={handleCloseInspector}
+        onRefresh={() => {
+          if (inspectedBotId) {
+            void loadInspectedBot(inspectedBotId);
+          }
+        }}
+        onFocusOnChart={(id) => setSelectedBotId(id)}
+        onValidateBot={(id) => {
+          void triggerValidation({ bot_id: id, candidate_limit: 1, validation_bars: 2400 });
+        }}
+      />
     </div>
   );
 }

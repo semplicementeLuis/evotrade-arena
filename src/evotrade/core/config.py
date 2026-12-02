@@ -109,7 +109,23 @@ class DataFeedConfig(BaseModel):
     hybrid_curriculum_stages: list[Literal["historical", "synthetic"]] = Field(
         default_factory=_default_hybrid_stages
     )
+    curriculum_symbols: list[str] = Field(default_factory=list)
+    symbol_rotation_candles: int = Field(default=1440, ge=60)
+    detect_historical_regime: bool = True
     synthetic: SyntheticParamsConfig = Field(default_factory=SyntheticParamsConfig)
+
+    @model_validator(mode="after")
+    def _validate_curriculum_symbols(self) -> DataFeedConfig:
+        if self.curriculum_symbols:
+            cleaned: list[str] = []
+            for sym in self.curriculum_symbols:
+                s = str(sym).strip()
+                if len(s) < 3:
+                    raise ValueError(f"Invalid curriculum symbol {sym!r}; must be >= 3 chars")
+                if s not in cleaned:
+                    cleaned.append(s)
+            self.curriculum_symbols = cleaned
+        return self
 
 
 class FeaturesConfig(BaseModel):
@@ -230,6 +246,8 @@ class ServerConfig(BaseModel):
     compute_mode: Literal["headless_turbo", "live_stream"] = "headless_turbo"
     device: Literal["auto", "cpu", "mps", "cuda"] = "auto"
     frontend_dist_dir: str = "frontend/dist"
+    checkpoint_dir: str = "data/checkpoints"
+    auto_checkpoint_steps: int = Field(default=0, ge=0)
 
 
 def deep_merge_overrides(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:

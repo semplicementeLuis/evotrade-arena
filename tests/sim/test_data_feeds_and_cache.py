@@ -26,10 +26,10 @@ from evotrade.data.synthetic import SyntheticMarketGenerator
 
 
 def test_configs_yaml_presets_validate_and_build_feeds() -> None:
-    """All 4 YAML presets validate cleanly via ArenaConfig.from_yaml and build working feeds."""
+    """All YAML presets validate cleanly via ArenaConfig.from_yaml and build working feeds."""
     repo_root = Path(__file__).resolve().parents[2]
     yaml_files = sorted((repo_root / "configs").glob("*.yaml"))
-    assert len(yaml_files) == 4
+    assert len(yaml_files) >= 5
 
     for path in yaml_files:
         cfg = ArenaConfig.from_yaml(path)
