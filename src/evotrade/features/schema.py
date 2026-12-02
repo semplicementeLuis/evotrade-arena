@@ -83,6 +83,18 @@ FEATURE_GROUPS: dict[str, tuple[str, ...]] = {
         "tod_sin",
         "tod_cos",
     ),
+    # Causal higher-timeframe (15m quarter-hour & 1h closed bars) + orderflow/funding trend.
+    # Deliberately avoids the substring "5m" to preserve closed-5m/partial-5m schema grouping.
+    "macro_tf_microstructure": (
+        "htf_qtr_ret_1",
+        "htf_qtr_ema_dist_atr",
+        "htf_qtr_rsi_14",
+        "htf_1h_ret_1",
+        "htf_1h_ema_dist_atr",
+        "htf_1h_trend_slope",
+        "orderflow_imbalance",
+        "funding_rate_trend",
+    ),
 }
 
 FEATURE_NAMES: tuple[str, ...] = tuple(

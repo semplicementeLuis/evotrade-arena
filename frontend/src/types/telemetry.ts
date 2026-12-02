@@ -331,3 +331,122 @@ export interface BotDetailResponse {
   recent_trades: TradeEvent[];
   explanation: GenomeExplanation;
 }
+
+export interface MetaPortfolioMember {
+  bot_id: string;
+  breed: string;
+  symbol: string;
+  dsr: number;
+  validation_passed: boolean;
+  weight: number;
+  bundle_dir: string;
+}
+
+export interface MetaPortfolioManifest {
+  name: string;
+  created_at: string;
+  feature_schema_hash: string;
+  weighting: 'risk_parity' | 'dsr' | 'equal';
+  min_consensus: number;
+  symbol: string;
+  member_count: number;
+  members: MetaPortfolioMember[];
+  bundle_dir: string;
+}
+
+export interface ExperimentRun {
+  run_id: string;
+  created_at: string;
+  name: string;
+  mode: string;
+  symbol: string;
+  curriculum_symbols: string[];
+  device: string;
+  seed: number;
+  steps_executed: number;
+  population_size: number;
+  mature_count: number;
+  mean_equity: number;
+  max_equity: number;
+  births_total: number;
+  deaths_total: number;
+  cryobank_archived: number;
+  validation_passed: number;
+  best_dsr: number;
+  tags: string[];
+  notes: string;
+  config: Record<string, unknown>;
+}
+
+export interface ExperimentCompareResponse {
+  runs: ExperimentRun[];
+  config_diffs: Array<{
+    param: string;
+    values: Record<string, unknown>;
+  }>;
+}
+
+export interface PaperOrderLogEntry {
+  timestamp: string;
+  step_idx?: number;
+  event_type: string;
+  side: string;
+  qty: number;
+  price: number;
+  realized_pnl: number;
+  return_pct?: number;
+}
+
+export interface PaperTradingStatus {
+  status: 'idle' | 'running' | 'stopped' | 'killed' | 'error';
+  target_name: string | null;
+  mode: string;
+  symbol: string;
+  offline: boolean;
+  poll_interval_sec: number;
+  started_at: string | null;
+  stopped_at: string | null;
+  kill_reason: string | null;
+  last_error: string | null;
+  bars_processed: number;
+  orders_submitted: number;
+  initial_capital: number;
+  equity: number;
+  wallet_balance: number;
+  peak_equity: number;
+  drawdown_pct: number;
+  daily_pnl_pct: number;
+  position_side: number;
+  position_qty: number;
+  entry_price: number;
+  last_price: number;
+  kill_switch: {
+    max_drawdown_pct: number;
+    max_daily_loss_pct: number;
+    max_consecutive_errors: number;
+  };
+  orders_log: PaperOrderLogEntry[];
+}
+
+export interface AlertHistoryEntry {
+  timestamp: string;
+  event: string;
+  title: string;
+  message: string;
+  status: string;
+  http_status: number | null;
+  error: string | null;
+}
+
+export interface AlertStatusResponse {
+  config: {
+    enabled: boolean;
+    has_webhook_url: boolean;
+    webhook_url_masked: string;
+    telegram_chat_id: string;
+    notify_on_validation: boolean;
+    notify_on_kill_switch: boolean;
+    notify_on_crash_regime: boolean;
+  };
+  history: AlertHistoryEntry[];
+}

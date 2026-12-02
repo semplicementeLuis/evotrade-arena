@@ -17,6 +17,7 @@ export function App() {
     health,
     wsStatus,
     finalists,
+    metaPortfolio,
     checkpoints,
     checkpointBusy,
     checkpointNotice,
@@ -29,6 +30,7 @@ export function App() {
     setSyntheticParams,
     triggerValidation,
     refreshFinalists,
+    buildMetaPortfolio,
     saveCheckpoint,
     loadCheckpoint,
     fetchBotDetail,
@@ -169,11 +171,15 @@ export function App() {
           cryobank={telemetry?.cryobank}
           validationStatus={validationStatus}
           finalists={finalists}
+          metaPortfolio={metaPortfolio}
           onTriggerValidation={(opts) => {
             void triggerValidation(opts);
           }}
           onRefreshFinalists={() => {
             void refreshFinalists();
+          }}
+          onBuildMetaPortfolio={(weighting) => {
+            void buildMetaPortfolio(weighting);
           }}
         />
       </main>

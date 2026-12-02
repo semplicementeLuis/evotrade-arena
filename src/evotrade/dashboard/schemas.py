@@ -154,6 +154,69 @@ class CheckpointLoadRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=128)
 
 
+class MetaPortfolioBuildRequest(BaseModel):
+    """Request payload for building a Meta-Portfolio ensemble from exported finalists."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    weighting: Literal["risk_parity", "dsr", "equal"] = "risk_parity"
+    min_consensus: float = Field(default=0.15, gt=0.0, lt=1.0)
+    max_members: int = Field(default=5, ge=1, le=10)
+
+
+class ExperimentSnapshotRequest(BaseModel):
+    """Request payload for saving the current arena run into the SQLite Experiment Tracker."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=96)
+    tags: list[str] = Field(default_factory=list)
+    notes: str = Field(default="", max_length=500)
+
+
+class ExperimentCompareRequest(BaseModel):
+    """Request payload for comparing 2..10 stored experiment runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_ids: list[str] = Field(..., min_length=2, max_length=10)
+
+
+class PaperStartRequest(BaseModel):
+    """Request payload for launching a live background paper-trading session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bundle_name: str = Field(..., min_length=1, max_length=128)
+    mode: Literal[
+        "dry_run",
+        "binance_testnet",
+        "binance_demo",
+        "bybit_demo",
+        "bybit_testnet",
+    ] = "dry_run"
+    symbol: str | None = Field(default=None, min_length=3, max_length=32)
+    initial_capital: float = Field(default=100.0, gt=0.0, le=1_000_000.0)
+    offline: bool = True
+    poll_interval_sec: float = Field(default=1.0, ge=0.1, le=60.0)
+    max_drawdown_pct: float = Field(default=0.15, gt=0.0, lt=1.0)
+    max_daily_loss_pct: float = Field(default=0.08, gt=0.0, lt=1.0)
+    max_consecutive_errors: int = Field(default=5, ge=1, le=50)
+
+
+class AlertConfigRequest(BaseModel):
+    """Request payload for configuring Discord/Telegram/Webhook notifications."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    webhook_url: str | None = Field(default=None, max_length=512)
+    telegram_chat_id: str | None = Field(default=None, max_length=64)
+    enabled: bool | None = None
+    notify_on_validation: bool | None = None
+    notify_on_kill_switch: bool | None = None
+    notify_on_crash_regime: bool | None = None
+
+
 class ValidationStatusResponse(BaseModel):
     """Status payload for background 3-stage validation and finalist export."""
 

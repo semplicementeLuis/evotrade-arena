@@ -64,7 +64,18 @@ _IDX_P5M_VOL_RATIO = FEATURE_INDEX["partial_5m_vol_ratio"]
 _IDX_TOD_SIN = FEATURE_INDEX["tod_sin"]
 _IDX_TOD_COS = FEATURE_INDEX["tod_cos"]
 
+_IDX_HTF_QTR_RET_1 = FEATURE_INDEX["htf_qtr_ret_1"]
+_IDX_HTF_QTR_EMA_DIST = FEATURE_INDEX["htf_qtr_ema_dist_atr"]
+_IDX_HTF_QTR_RSI_14 = FEATURE_INDEX["htf_qtr_rsi_14"]
+_IDX_HTF_1H_RET_1 = FEATURE_INDEX["htf_1h_ret_1"]
+_IDX_HTF_1H_EMA_DIST = FEATURE_INDEX["htf_1h_ema_dist_atr"]
+_IDX_HTF_1H_SLOPE = FEATURE_INDEX["htf_1h_trend_slope"]
+_IDX_ORDERFLOW_IMB = FEATURE_INDEX["orderflow_imbalance"]
+_IDX_FUNDING_TREND = FEATURE_INDEX["funding_rate_trend"]
+
 _DAY_MS: int = 86_400_000
+_QTR_MS: int = 900_000
+_HOUR_MS: int = 3_600_000
 
 
 def _safe_price_ratio(num: float, denom: float, scale_ref: float, eps: float) -> float:
@@ -176,6 +187,42 @@ class CausalIndicatorEngine:
         self._5m_prev_close: float | None = None
         self._cached_closed_5m: list[float] = [0.0] * 6
 
+        # Causal closed-15m (quarter-hour) aggregator + indicator state
+        self._qtr_bucket_start: int | None = None
+        self._qtr_open: float = 0.0
+        self._qtr_high: float = 0.0
+        self._qtr_low: float = 0.0
+        self._qtr_close: float = 0.0
+        self._qtr_count: int = 0
+        self._qtr_prev_close: float | None = None
+        self._qtr_ema9: float = 0.0
+        self._qtr_atr: float = 0.0
+        self._qtr_tr_sum: float = 0.0
+        self._qtr_rsi_gain: float = 0.0
+        self._qtr_rsi_loss: float = 0.0
+        self._cached_qtr: list[float] = [0.0, 0.0, 0.0]
+
+        # Causal closed-1h aggregator + indicator state
+        self._1h_bucket_start: int | None = None
+        self._1h_open: float = 0.0
+        self._1h_high: float = 0.0
+        self._1h_low: float = 0.0
+        self._1h_close: float = 0.0
+        self._1h_count: int = 0
+        self._1h_prev_close: float | None = None
+        self._1h_ema9: float = 0.0
+        self._1h_prev_ema9: float = 0.0
+        self._1h_atr: float = 0.0
+        self._1h_tr_sum: float = 0.0
+        self._cached_1h: list[float] = [0.0, 0.0, 0.0]
+
+        # Causal order-flow imbalance & funding rate trend state
+        self._ewma_signed_flow: float = 0.0
+        self._ewma_abs_flow: float = 0.0
+        self._ewma_funding_fast: float = 0.0
+        self._ewma_funding_slow: float = 0.0
+        self._funding_initialized: bool = False
+
     @property
     def atr(self) -> float:
         """Current causal 1m Wilder ATR in price units."""
@@ -258,6 +305,133 @@ class CausalIndicatorEngine:
             )
 
         self._cached_closed_5m = [ret1, ret3, ema_dist, rsi5, atr5_pct, vol_rel_5m]
+
+    def _finalize_qtr_bar(self, h: float, lo: float, c: float) -> None:
+        eps = self._eps
+        self._qtr_count += 1
+        if self._qtr_prev_close is None:
+            tr = h - lo
+            self._qtr_ema9 = c
+            self._qtr_rsi_gain = 0.0
+            self._qtr_rsi_loss = 0.0
+            ret1 = 0.0
+        else:
+            prev_c = self._qtr_prev_close
+            tr = max(h - lo, abs(h - prev_c), abs(lo - prev_c))
+            self._qtr_ema9 += (2.0 / 10.0) * (c - self._qtr_ema9)
+            diff = c - prev_c
+            gain = diff if diff > 0.0 else 0.0
+            loss = -diff if diff < 0.0 else 0.0
+            if self._qtr_count <= 15:
+                k = 1.0 / 14.0
+                self._qtr_rsi_gain += k * (gain - self._qtr_rsi_gain)
+                self._qtr_rsi_loss += k * (loss - self._qtr_rsi_loss)
+            else:
+                self._qtr_rsi_gain = (13.0 * self._qtr_rsi_gain + gain) / 14.0
+                self._qtr_rsi_loss = (13.0 * self._qtr_rsi_loss + loss) / 14.0
+            ret1 = _clamp((c - prev_c) / (prev_c + eps * prev_c), -1.0, 1.0)
+
+        if self._qtr_count <= self._atr_period:
+            self._qtr_tr_sum += tr
+            self._qtr_atr = self._qtr_tr_sum / float(self._qtr_count)
+        else:
+            self._qtr_atr = ((self._atr_period - 1) * self._qtr_atr + tr) / float(self._atr_period)
+
+        self._qtr_prev_close = c
+        ema_dist = _clamp(_safe_price_ratio(c - self._qtr_ema9, self._qtr_atr, c, eps), -10.0, 10.0)
+        rsi_qtr = _wilder_rsi_norm(self._qtr_rsi_gain, self._qtr_rsi_loss, c)
+        self._cached_qtr = [ret1, ema_dist, rsi_qtr]
+
+    def _finalize_1h_bar(self, h: float, lo: float, c: float) -> None:
+        eps = self._eps
+        self._1h_count += 1
+        if self._1h_prev_close is None:
+            tr = h - lo
+            self._1h_ema9 = c
+            self._1h_prev_ema9 = c
+            ret1 = 0.0
+        else:
+            prev_c = self._1h_prev_close
+            tr = max(h - lo, abs(h - prev_c), abs(lo - prev_c))
+            self._1h_prev_ema9 = self._1h_ema9
+            self._1h_ema9 += (2.0 / 10.0) * (c - self._1h_ema9)
+            ret1 = _clamp((c - prev_c) / (prev_c + eps * prev_c), -1.0, 1.0)
+
+        if self._1h_count <= self._atr_period:
+            self._1h_tr_sum += tr
+            self._1h_atr = self._1h_tr_sum / float(self._1h_count)
+        else:
+            self._1h_atr = ((self._atr_period - 1) * self._1h_atr + tr) / float(self._atr_period)
+
+        self._1h_prev_close = c
+        ema_dist = _clamp(_safe_price_ratio(c - self._1h_ema9, self._1h_atr, c, eps), -10.0, 10.0)
+        slope = _clamp(
+            _safe_price_ratio(self._1h_ema9 - self._1h_prev_ema9, self._1h_atr, c, eps),
+            -10.0,
+            10.0,
+        )
+        self._cached_1h = [ret1, ema_dist, slope]
+
+    def _ingest_htf_candle(
+        self,
+        ts_ms: int,
+        close_ts_ms: int,
+        o: float,
+        h: float,
+        lo: float,
+        c: float,
+    ) -> None:
+        # 15m quarter-hour causal bar tracking
+        qtr_start = (ts_ms // _QTR_MS) * _QTR_MS
+        if self._qtr_bucket_start is None:
+            self._qtr_bucket_start = qtr_start
+            self._qtr_open = o
+            self._qtr_high = h
+            self._qtr_low = lo
+            self._qtr_close = c
+        elif qtr_start != self._qtr_bucket_start:
+            self._finalize_qtr_bar(self._qtr_high, self._qtr_low, self._qtr_close)
+            self._qtr_bucket_start = qtr_start
+            self._qtr_open = o
+            self._qtr_high = h
+            self._qtr_low = lo
+            self._qtr_close = c
+        else:
+            if h > self._qtr_high:
+                self._qtr_high = h
+            if lo < self._qtr_low:
+                self._qtr_low = lo
+            self._qtr_close = c
+
+        if close_ts_ms >= self._qtr_bucket_start + _QTR_MS:
+            self._finalize_qtr_bar(self._qtr_high, self._qtr_low, self._qtr_close)
+            self._qtr_bucket_start = None
+
+        # 1h causal bar tracking
+        h1_start = (ts_ms // _HOUR_MS) * _HOUR_MS
+        if self._1h_bucket_start is None:
+            self._1h_bucket_start = h1_start
+            self._1h_open = o
+            self._1h_high = h
+            self._1h_low = lo
+            self._1h_close = c
+        elif h1_start != self._1h_bucket_start:
+            self._finalize_1h_bar(self._1h_high, self._1h_low, self._1h_close)
+            self._1h_bucket_start = h1_start
+            self._1h_open = o
+            self._1h_high = h
+            self._1h_low = lo
+            self._1h_close = c
+        else:
+            if h > self._1h_high:
+                self._1h_high = h
+            if lo < self._1h_low:
+                self._1h_low = lo
+            self._1h_close = c
+
+        if close_ts_ms >= self._1h_bucket_start + _HOUR_MS:
+            self._finalize_1h_bar(self._1h_high, self._1h_low, self._1h_close)
+            self._1h_bucket_start = None
 
     def update(self, step_view: MarketStepView) -> np.ndarray:
         """Ingest one causal MarketStepView and return (F_MKT,) float32 feature vector."""
@@ -574,6 +748,45 @@ class CausalIndicatorEngine:
         angle = 2.0 * math.pi * tod_frac
         out[_IDX_TOD_SIN] = math.sin(angle)
         out[_IDX_TOD_COS] = math.cos(angle)
+
+        # Higher-timeframe (15m & 1h closed bars) + orderflow imbalance + funding rate trend
+        self._ingest_htf_candle(candle.ts_ms, candle.close_ts_ms, o, h, lo, c)
+        out[_IDX_HTF_QTR_RET_1] = self._cached_qtr[0]
+        out[_IDX_HTF_QTR_EMA_DIST] = self._cached_qtr[1]
+        out[_IDX_HTF_QTR_RSI_14] = self._cached_qtr[2]
+        out[_IDX_HTF_1H_RET_1] = self._cached_1h[0]
+        out[_IDX_HTF_1H_EMA_DIST] = self._cached_1h[1]
+        out[_IDX_HTF_1H_SLOPE] = self._cached_1h[2]
+
+        # Scale-invariant orderflow pressure proxy in [-1, 1]
+        body_pressure = (
+            _clamp((c - o) / (bar_rng + eps * c), -1.0, 1.0) if bar_rng > 1e-15 * c else 0.0
+        )
+        flow_weight = max(v, 0.0)
+        alpha_of = 2.0 / 16.0
+        self._ewma_signed_flow += alpha_of * (body_pressure * flow_weight - self._ewma_signed_flow)
+        self._ewma_abs_flow += alpha_of * (flow_weight - self._ewma_abs_flow)
+        if self._ewma_abs_flow <= 1e-15:
+            out[_IDX_ORDERFLOW_IMB] = 0.0
+        else:
+            out[_IDX_ORDERFLOW_IMB] = _clamp(
+                self._ewma_signed_flow / (self._ewma_abs_flow + eps * self._ewma_abs_flow),
+                -1.0,
+                1.0,
+            )
+
+        # Funding rate trend (fast - slow EWMA in bps)
+        fr_bps = float(candle.funding_rate) * 1e4
+        if not self._funding_initialized:
+            self._ewma_funding_fast = fr_bps
+            self._ewma_funding_slow = fr_bps
+            self._funding_initialized = True
+        else:
+            self._ewma_funding_fast += (2.0 / 15.0) * (fr_bps - self._ewma_funding_fast)
+            self._ewma_funding_slow += (2.0 / 61.0) * (fr_bps - self._ewma_funding_slow)
+        out[_IDX_FUNDING_TREND] = _clamp(
+            self._ewma_funding_fast - self._ewma_funding_slow, -200.0, 200.0
+        )
 
         vec = out.astype(np.float32)
         if not np.all(np.isfinite(vec)):

@@ -1,20 +1,30 @@
-import { CheckCircle2, Play, ShieldCheck, XCircle } from 'lucide-react';
-import type { FinalistSummary, ValidationStatusResponse } from '../types/telemetry';
-import { formatFixed } from '../utils/format';
+import { useState } from 'react';
+import { CheckCircle2, Layers, Play, ShieldCheck, XCircle } from 'lucide-react';
+import type {
+  FinalistSummary,
+  MetaPortfolioManifest,
+  ValidationStatusResponse,
+} from '../types/telemetry';
+import { formatFixed, formatPct } from '../utils/format';
 
 interface ValidationPanelProps {
   validationStatus: ValidationStatusResponse;
   finalists: FinalistSummary[];
+  metaPortfolio: MetaPortfolioManifest | null;
   onTriggerValidation: (opts?: { candidate_limit?: number; validation_bars?: number }) => void;
   onRefreshFinalists: () => void;
+  onBuildMetaPortfolio: (weighting: 'risk_parity' | 'dsr' | 'equal') => void;
 }
 
 export function ValidationPanel({
   validationStatus,
   finalists,
+  metaPortfolio,
   onTriggerValidation,
   onRefreshFinalists,
+  onBuildMetaPortfolio,
 }: ValidationPanelProps) {
+  const [weighting, setWeighting] = useState<'risk_parity' | 'dsr' | 'equal'>('risk_parity');
   const isRunning = validationStatus.status === 'running';
   const summary = validationStatus.summary;
 
@@ -154,6 +164,59 @@ export function ValidationPanel({
             </tbody>
           </table>
         </div>
+      </div>
+
+      <div className="medium-card">
+        <div className="validation-header-bar">
+          <div className="title-with-icon">
+            <Layers size={16} aria-hidden="true" />
+            <div>
+              <h4>Meta-Portfolio Ensemble dei Finalisti</h4>
+              <p className="panel-sub">
+                Combina i finalisti esportati in un unico Meta-Bot pesato per rischio e DSR
+              </p>
+            </div>
+          </div>
+
+          <div className="validation-actions">
+            <select
+              aria-label="Schema di pesatura Meta-Portfolio"
+              value={weighting}
+              onChange={(e) => setWeighting(e.target.value as 'risk_parity' | 'dsr' | 'equal')}
+            >
+              <option value="risk_parity">Risk-Parity (DSR / Drawdown)</option>
+              <option value="dsr">Pesato per DSR</option>
+              <option value="equal">Pesi Uguali</option>
+            </select>
+            <button
+              type="button"
+              className="btn-chip"
+              disabled={finalists.length === 0}
+              onClick={() => onBuildMetaPortfolio(weighting)}
+            >
+              <Layers size={13} aria-hidden="true" />
+              <span>Genera Meta-Portfolio</span>
+            </button>
+          </div>
+        </div>
+
+        {metaPortfolio ? (
+          <div className="feature-chip-grid" style={{ marginTop: '0.65rem' }}>
+            {metaPortfolio.members.map((m) => (
+              <div key={m.bot_id} className="feature-chip">
+                <span className="mono-cell">
+                  {m.bot_id} ({m.breed})
+                </span>
+                <strong className="mono-val val-positive">{formatPct(m.weight, 1)}</strong>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="panel-sub" style={{ marginTop: '0.5rem' }}>
+            Nessun Meta-Portfolio generato ancora. Esporta i finalisti e premi &ldquo;Genera
+            Meta-Portfolio&rdquo; per usarlo nel Paper Trading Live.
+          </p>
+        )}
       </div>
     </div>
   );

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import threading
 import time
@@ -23,11 +24,21 @@ from evotrade.ecology.checkpoint import (
     sanitize_checkpoint_name,
 )
 from evotrade.ecology.runner import ArenaRunner
+from evotrade.ecology.tracker import ExperimentTracker
 from evotrade.export.exporter import list_exported_finalists, select_and_export_finalists
+from evotrade.export.live_paper import LivePaperTradingManager
+from evotrade.export.meta_portfolio import build_and_export_meta_portfolio
+from evotrade.export.notifier import WebhookNotifier
 from evotrade.features.schema import FEATURE_SCHEMA_HASH
 from evotrade.validation.pipeline import FinalistValidationReport, ValidationPipeline
 
-from .schemas import ValidationRunRequest
+from .schemas import (
+    AlertConfigRequest,
+    ExperimentSnapshotRequest,
+    MetaPortfolioBuildRequest,
+    PaperStartRequest,
+    ValidationRunRequest,
+)
 
 
 class UnsupportedModeError(ValueError):
@@ -78,6 +89,7 @@ class DashboardController:
         runner: ArenaRunner | None = None,
         export_dir: Path | str = "exports/finalists",
         checkpoint_dir: Path | str | None = None,
+        experiments_db: Path | str = "data/experiments.db",
         auto_step: bool = True,
         max_candle_history: int = 500,
     ) -> None:
@@ -94,6 +106,12 @@ class DashboardController:
         self.checkpoint_dir = Path(
             checkpoint_dir if checkpoint_dir is not None else self.config.server.checkpoint_dir
         )
+        self.tracker = ExperimentTracker(db_path=experiments_db)
+        self.notifier = WebhookNotifier()
+        self.paper_manager = LivePaperTradingManager(
+            export_dir=self.export_dir,
+            notifier=self.notifier,
+        )
         self.auto_step = bool(auto_step)
         self.runner = runner if runner is not None else ArenaRunner(config=self.config)
 
@@ -104,6 +122,7 @@ class DashboardController:
 
         self._candles: deque[dict[str, Any]] = deque(maxlen=max(32, int(max_candle_history)))
         self._last_candle_symbol: str = self.runner.active_symbol
+        self._last_notified_regime: str = "sideways"
         self._synthetic_params: SyntheticParamsConfig = self.config.data.synthetic.model_copy(
             deep=True
         )
@@ -143,12 +162,13 @@ class DashboardController:
             self._step_thread.start()
 
     def stop(self) -> None:
-        """Signal background simulation loop to stop and wait briefly for exit."""
+        """Signal background simulation and paper-trading loops to stop."""
         self._stop_event.set()
         thread = self._step_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
         self._step_thread = None
+        self.paper_manager.stop()
 
     def step_once(self) -> dict[str, Any] | None:
         """Execute a single ArenaRunner step safely under _step_lock."""
@@ -174,6 +194,15 @@ class DashboardController:
                 self.runner.telemetry_buffer.publish_patch(
                     {"recent_candles": self.get_recent_candles()}
                 )
+        regime_val = str(tel.get("regime", "sideways"))
+        if regime_val == "high_vol_crash" and self._last_notified_regime != "high_vol_crash":
+            self.notifier.send(
+                event="crash_regime",
+                title=f"Regime HIGH_VOL_CRASH rilevato su {step_sym}",
+                message=f"Step #{tel.get('step_idx', 0)} · Cryobank re-iniezioni attive",
+                details={"symbol": step_sym, "step_idx": tel.get("step_idx", 0)},
+            )
+        self._last_notified_regime = regime_val
         return tel
 
     def _step_loop(self) -> None:
@@ -386,6 +415,127 @@ class DashboardController:
         out: dict[str, Any] = sanitize_telemetry_json(meta)
         return out
 
+    def get_meta_portfolio(self) -> dict[str, Any] | None:
+        """Return the exported Meta-Portfolio manifest if present."""
+        manifest_path = self.export_dir / "_meta_portfolio" / "meta_manifest.json"
+        if not manifest_path.is_file():
+            return None
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        out: dict[str, Any] = sanitize_telemetry_json(raw)
+        return out
+
+    def build_meta_portfolio(self, req: MetaPortfolioBuildRequest) -> dict[str, Any]:
+        """Build and export a Meta-Portfolio ensemble from validated finalists."""
+        manifest = build_and_export_meta_portfolio(
+            export_dir=self.export_dir,
+            weighting=req.weighting,
+            min_consensus=req.min_consensus,
+            max_members=req.max_members,
+        )
+        out: dict[str, Any] = sanitize_telemetry_json(manifest)
+        return out
+
+    def list_experiments(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List stored runs from the SQLite Experiment Tracker."""
+        out: list[dict[str, Any]] = sanitize_telemetry_json(self.tracker.list_runs(limit=limit))
+        return out
+
+    def record_current_experiment(self, req: ExperimentSnapshotRequest) -> dict[str, Any]:
+        """Snapshot the live arena metrics & config into the SQLite Experiment Tracker."""
+        with self._step_lock:
+            tel = self.runner.get_telemetry()
+            vitals = tel.get("vital_stats", {})
+            val_state = self.get_validation_status()
+            val_sum = val_state.get("summary") or {}
+            reports = val_sum.get("reports") or []
+            best_dsr = max((float(r.get("dsr", 0.0)) for r in reports), default=0.0)
+            val_passed = int(val_sum.get("candidates_passed", 0))
+            rec = self.tracker.record_run(
+                name=req.name,
+                mode=self.config.server.compute_mode,
+                symbol=str(tel.get("symbol", self.config.sim.symbol)),
+                curriculum_symbols=list(tel.get("curriculum_symbols", [self.config.sim.symbol])),
+                device=str(self.runner.device),
+                seed=self.runner.seed,
+                steps_executed=int(tel.get("steps_executed", 0)),
+                population_size=int(tel.get("population_size", 0)),
+                mature_count=int(vitals.get("mature_count", 0)),
+                mean_equity=float(vitals.get("mean_equity", 0.0)),
+                max_equity=float(vitals.get("max_equity", 0.0)),
+                births_total=int(tel.get("births_total", 0)),
+                deaths_total=int(tel.get("deaths_total", 0)),
+                cryobank_archived=int(self.runner.cryobank.total_archived()),
+                validation_passed=val_passed,
+                best_dsr=best_dsr,
+                tags=req.tags,
+                notes=req.notes,
+                config=self.config.model_dump(mode="json"),
+            )
+        out: dict[str, Any] = sanitize_telemetry_json(rec)
+        return out
+
+    def compare_experiments(self, run_ids: list[str]) -> dict[str, Any]:
+        out: dict[str, Any] = sanitize_telemetry_json(self.tracker.compare_runs(run_ids))
+        return out
+
+    def delete_experiment(self, run_id: str) -> bool:
+        return self.tracker.delete_run(run_id)
+
+    def get_paper_status(self) -> dict[str, Any]:
+        out: dict[str, Any] = sanitize_telemetry_json(self.paper_manager.get_status())
+        return out
+
+    def start_paper_trading(self, req: PaperStartRequest) -> dict[str, Any]:
+        status = self.paper_manager.start(
+            bundle_name=req.bundle_name,
+            mode=req.mode,
+            symbol=req.symbol,
+            initial_capital=req.initial_capital,
+            offline=req.offline,
+            poll_interval_sec=req.poll_interval_sec,
+            max_drawdown_pct=req.max_drawdown_pct,
+            max_daily_loss_pct=req.max_daily_loss_pct,
+            max_consecutive_errors=req.max_consecutive_errors,
+        )
+        out: dict[str, Any] = sanitize_telemetry_json(status)
+        return out
+
+    def stop_paper_trading(self) -> dict[str, Any]:
+        out: dict[str, Any] = sanitize_telemetry_json(self.paper_manager.stop())
+        return out
+
+    def get_alert_status(self) -> dict[str, Any]:
+        out: dict[str, Any] = sanitize_telemetry_json(
+            {
+                "config": self.notifier.get_config(),
+                "history": self.notifier.get_history(),
+            }
+        )
+        return out
+
+    def update_alert_config(self, req: AlertConfigRequest) -> dict[str, Any]:
+        cfg = self.notifier.update_config(
+            webhook_url=req.webhook_url,
+            telegram_chat_id=req.telegram_chat_id,
+            enabled=req.enabled,
+            notify_on_validation=req.notify_on_validation,
+            notify_on_kill_switch=req.notify_on_kill_switch,
+            notify_on_crash_regime=req.notify_on_crash_regime,
+        )
+        out: dict[str, Any] = sanitize_telemetry_json({"status": "ok", "config": cfg})
+        return out
+
+    def send_test_alert(self) -> dict[str, Any]:
+        res = self.notifier.send(
+            event="test",
+            title="Test notifica EvoTrade Arena",
+            message=f"Connessione webhook attiva su {self.runner.active_symbol}",
+            blocking=True,
+            force=True,
+        )
+        out: dict[str, Any] = sanitize_telemetry_json(res)
+        return out
+
     def set_paused(self, paused: bool) -> dict[str, Any]:
         """Pause or resume live simulation stepping."""
         with self._step_lock:
@@ -580,6 +730,20 @@ class DashboardController:
                     "error": None,
                     "summary": summary,
                 }
+            self.notifier.send(
+                event="validation",
+                title="Validazione a 3 Stadi completata",
+                message=(
+                    f"Valutati: {summary['candidates_evaluated']} · "
+                    f"Promossi: {summary['candidates_passed']} · "
+                    f"Esportati: {summary['exported_count']}"
+                ),
+                details={
+                    "evaluated": summary["candidates_evaluated"],
+                    "passed": summary["candidates_passed"],
+                    "exported": summary["exported_count"],
+                },
+            )
         except Exception as exc:
             with self._validation_lock:
                 self._validation_state = {

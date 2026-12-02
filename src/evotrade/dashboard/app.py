@@ -21,10 +21,15 @@ from evotrade.ecology.runner import ArenaRunner
 
 from .controller import DashboardController, UnsupportedModeError, sanitize_telemetry_json
 from .schemas import (
+    AlertConfigRequest,
     CheckpointLoadRequest,
     CheckpointSaveRequest,
+    ExperimentCompareRequest,
+    ExperimentSnapshotRequest,
     HealthResponse,
+    MetaPortfolioBuildRequest,
     MutationControlRequest,
+    PaperStartRequest,
     PauseControlRequest,
     SpeedControlRequest,
     SyntheticControlRequest,
@@ -77,6 +82,7 @@ def create_app(
     runner: ArenaRunner | None = None,
     export_dir: Path | str = "exports/finalists",
     checkpoint_dir: Path | str | None = None,
+    experiments_db: Path | str = "data/experiments.db",
     auto_step: bool = True,
     ws_hz: float | None = None,
 ) -> FastAPI:
@@ -87,6 +93,7 @@ def create_app(
         runner=runner,
         export_dir=export_dir,
         checkpoint_dir=checkpoint_dir,
+        experiments_db=experiments_db,
         auto_step=auto_step,
     )
     eff_ws_hz = _clamp_ws_hz(ws_hz, controller.config)
@@ -191,6 +198,77 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/finalists/meta-portfolio")
+    def api_meta_portfolio_get() -> dict[str, Any]:
+        meta = controller.get_meta_portfolio()
+        return {"exists": meta is not None, "meta_portfolio": meta}
+
+    @app.post("/api/finalists/meta-portfolio")
+    def api_meta_portfolio_build(
+        body: MetaPortfolioBuildRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body if body is not None else MetaPortfolioBuildRequest()
+        try:
+            manifest = controller.build_meta_portfolio(req)
+            return {"status": "ok", "meta_portfolio": manifest}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/experiments")
+    def api_experiments_list(limit: int = 50) -> list[dict[str, Any]]:
+        return controller.list_experiments(limit=limit)
+
+    @app.post("/api/experiments/snapshot")
+    def api_experiments_snapshot(
+        body: ExperimentSnapshotRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body if body is not None else ExperimentSnapshotRequest()
+        rec = controller.record_current_experiment(req)
+        return {"status": "ok", "experiment": rec}
+
+    @app.post("/api/experiments/compare")
+    def api_experiments_compare(body: ExperimentCompareRequest) -> dict[str, Any]:
+        return controller.compare_experiments(body.run_ids)
+
+    @app.delete("/api/experiments/{run_id}")
+    def api_experiments_delete(run_id: str) -> dict[str, Any]:
+        deleted = controller.delete_experiment(run_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Experiment {run_id!r} not found")
+        return {"status": "ok", "deleted": run_id}
+
+    @app.get("/api/paper/status")
+    def api_paper_status() -> dict[str, Any]:
+        return controller.get_paper_status()
+
+    @app.post("/api/paper/start")
+    def api_paper_start(body: PaperStartRequest) -> dict[str, Any]:
+        try:
+            return controller.start_paper_trading(body)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/paper/stop")
+    def api_paper_stop() -> dict[str, Any]:
+        return controller.stop_paper_trading()
+
+    @app.get("/api/alerts/status")
+    def api_alerts_status() -> dict[str, Any]:
+        return controller.get_alert_status()
+
+    @app.post("/api/alerts/config")
+    def api_alerts_config(body: AlertConfigRequest) -> dict[str, Any]:
+        try:
+            return controller.update_alert_config(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/alerts/test")
+    def api_alerts_test() -> dict[str, Any]:
+        return controller.send_test_alert()
 
     @app.post("/api/control/pause")
     def api_control_pause(body: PauseControlRequest) -> dict[str, Any]:

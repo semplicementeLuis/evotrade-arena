@@ -17,6 +17,7 @@ data/cache/*
 !data/cache/.gitkeep
 data/checkpoints/*
 !data/checkpoints/.gitkeep
+data/experiments.db*
 exports/finalists/*
 !exports/finalists/.gitkeep
 

@@ -7,6 +7,7 @@ import type {
   ControlsState,
   FinalistSummary,
   HealthResponse,
+  MetaPortfolioManifest,
   SyntheticParamsState,
   ValidationStatusResponse,
   WsFrame,
@@ -78,6 +79,7 @@ export function useArenaStream() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
   const [finalists, setFinalists] = useState<FinalistSummary[]>([]);
+  const [metaPortfolio, setMetaPortfolio] = useState<MetaPortfolioManifest | null>(null);
   const [checkpoints, setCheckpoints] = useState<CheckpointSummary[]>([]);
   const [checkpointBusy, setCheckpointBusy] = useState<boolean>(false);
   const [checkpointNotice, setCheckpointNotice] = useState<string | null>(null);
@@ -106,10 +108,20 @@ export function useArenaStream() {
 
   const refreshFinalists = useCallback(async () => {
     try {
-      const resp = await fetch('/api/finalists');
-      if (resp.ok) {
-        const data = (await resp.json()) as FinalistSummary[];
+      const [finResp, metaResp] = await Promise.all([
+        fetch('/api/finalists'),
+        fetch('/api/finalists/meta-portfolio'),
+      ]);
+      if (finResp.ok) {
+        const data = (await finResp.json()) as FinalistSummary[];
         setFinalists(data);
+      }
+      if (metaResp.ok) {
+        const mdata = (await metaResp.json()) as {
+          exists: boolean;
+          meta_portfolio: MetaPortfolioManifest | null;
+        };
+        setMetaPortfolio(mdata.meta_portfolio ?? null);
       }
     } catch {
       // ignore
@@ -408,6 +420,22 @@ export function useArenaStream() {
     [applyFramePayload, refreshCheckpoints, refreshHealth],
   );
 
+  const buildMetaPortfolio = useCallback(
+    async (weighting: 'risk_parity' | 'dsr' | 'equal' = 'risk_parity') => {
+      setControlError(null);
+      try {
+        const res = await postJson<{ meta_portfolio: MetaPortfolioManifest }>(
+          '/api/finalists/meta-portfolio',
+          { weighting },
+        );
+        setMetaPortfolio(res.meta_portfolio);
+      } catch (err) {
+        setControlError(err instanceof Error ? err.message : 'Errore creazione Meta-Portfolio');
+      }
+    },
+    [],
+  );
+
   const fetchBotDetail = useCallback(async (botId: string): Promise<BotDetailResponse | null> => {
     try {
       const resp = await fetch(`/api/bots/${encodeURIComponent(botId)}`);
@@ -424,6 +452,7 @@ export function useArenaStream() {
     health,
     wsStatus,
     finalists,
+    metaPortfolio,
     checkpoints,
     checkpointBusy,
     checkpointNotice,
@@ -436,6 +465,7 @@ export function useArenaStream() {
     setSyntheticParams,
     triggerValidation,
     refreshFinalists,
+    buildMetaPortfolio,
     refreshCheckpoints,
     saveCheckpoint,
     loadCheckpoint,

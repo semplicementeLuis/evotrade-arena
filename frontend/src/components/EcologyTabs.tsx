@@ -3,10 +3,13 @@ import type {
   CryobankSummary,
   FinalistSummary,
   GenealogyEvent,
+  MetaPortfolioManifest,
   ValidationStatusResponse,
   VitalStats,
 } from '../types/telemetry';
 import { formatFixed, safeNum } from '../utils/format';
+import { ExperimentsPanel } from './ExperimentsPanel';
+import { PaperTradingPanel } from './PaperTradingPanel';
 import { ValidationPanel } from './ValidationPanel';
 
 interface EcologyTabsProps {
@@ -16,17 +19,21 @@ interface EcologyTabsProps {
   cryobank: CryobankSummary | undefined;
   validationStatus: ValidationStatusResponse;
   finalists: FinalistSummary[];
+  metaPortfolio: MetaPortfolioManifest | null;
   onTriggerValidation: (opts?: { candidate_limit?: number; validation_bars?: number }) => void;
   onRefreshFinalists: () => void;
+  onBuildMetaPortfolio: (weighting: 'risk_parity' | 'dsr' | 'equal') => void;
 }
 
-type TabId = 'indicators' | 'genealogy' | 'cryobank' | 'validation';
+type TabId = 'indicators' | 'genealogy' | 'cryobank' | 'validation' | 'paper' | 'experiments';
 
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: 'indicators', label: 'Indicatori & Mortalità' },
   { id: 'genealogy', label: 'Genealogia & Eventi' },
   { id: 'cryobank', label: 'Cryobank Multi-Regime' },
   { id: 'validation', label: 'Validazione & Finalisti' },
+  { id: 'paper', label: 'Paper Trading & Alert' },
+  { id: 'experiments', label: 'Esperimenti & Run' },
 ];
 
 export function EcologyTabs({
@@ -36,8 +43,10 @@ export function EcologyTabs({
   cryobank,
   validationStatus,
   finalists,
+  metaPortfolio,
   onTriggerValidation,
   onRefreshFinalists,
+  onBuildMetaPortfolio,
 }: EcologyTabsProps) {
   const [activeTab, setActiveTab] = useState<TabId>('indicators');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -264,9 +273,37 @@ export function EcologyTabs({
             <ValidationPanel
               validationStatus={validationStatus}
               finalists={finalists}
+              metaPortfolio={metaPortfolio}
               onTriggerValidation={onTriggerValidation}
               onRefreshFinalists={onRefreshFinalists}
+              onBuildMetaPortfolio={onBuildMetaPortfolio}
             />
+          </div>
+        </div>
+
+        <div
+          role="tabpanel"
+          id="panel-paper"
+          aria-labelledby="tab-paper"
+          hidden={activeTab !== 'paper'}
+        >
+          <div className="tabpanel-body">
+            <PaperTradingPanel
+              finalists={finalists}
+              metaPortfolio={metaPortfolio}
+              active={activeTab === 'paper'}
+            />
+          </div>
+        </div>
+
+        <div
+          role="tabpanel"
+          id="panel-experiments"
+          aria-labelledby="tab-experiments"
+          hidden={activeTab !== 'experiments'}
+        >
+          <div className="tabpanel-body">
+            <ExperimentsPanel active={activeTab === 'experiments'} />
           </div>
         </div>
       </div>

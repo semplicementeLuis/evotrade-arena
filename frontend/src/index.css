@@ -1364,3 +1364,71 @@ dialog.inspector-dialog[open] {
   border-top: 1px solid var(--border);
   background: var(--surface-elevated);
 }
+
+/* Medium-priority panels: Paper Trading, Alerts, Meta-Portfolio, Experiments */
+.medium-panel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.medium-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.medium-card h3,
+.medium-card h4 {
+  margin: 0;
+  font-size: 0.92rem;
+}
+
+.paper-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 0.6rem;
+}
+
+.field-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.alert-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.exp-snapshot-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 0.55rem;
+  align-items: center;
+}
+
+@media (max-width: 720px) {
+  .exp-snapshot-bar {
+    grid-template-columns: 1fr;
+  }
+}

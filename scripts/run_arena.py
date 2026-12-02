@@ -18,6 +18,7 @@ if str(_SRC_ROOT) not in sys.path:
 from evotrade.core.config import ArenaConfig, load_config  # noqa: E402
 from evotrade.data.feed_manager import MarketDataFeed  # noqa: E402
 from evotrade.ecology.runner import ArenaRunner  # noqa: E402
+from evotrade.ecology.tracker import ExperimentTracker  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,6 +107,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--track-experiment",
+        action="store_true",
+        help="Record headless_turbo run summary and config in SQLite Experiment Tracker.",
+    )
+    parser.add_argument(
+        "--experiment-name",
+        type=str,
+        default=None,
+        help="Optional label for the tracked experiment run.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print headless_turbo run summary as JSON.",
@@ -128,6 +140,8 @@ def run_arena(
     save_checkpoint_path: Path | str | None = None,
     auto_checkpoint_steps: int | None = None,
     curriculum_symbols: str | None = None,
+    track_experiment: bool = False,
+    experiment_name: str | None = None,
     json_output: bool = False,
 ) -> int:
     """Execute EvoTrade Arena in headless_turbo or live_stream mode."""
@@ -213,6 +227,26 @@ def run_arena(
         }
         if saved_ckpt is not None:
             summary["checkpoint"] = saved_ckpt
+        if track_experiment:
+            tracker = ExperimentTracker()
+            exp_rec = tracker.record_run(
+                name=experiment_name,
+                mode="headless_turbo",
+                symbol=str(summary["symbol"]),
+                curriculum_symbols=list(summary["curriculum_symbols"]),
+                device=str(summary["device"]),
+                seed=cfg.seed,
+                steps_executed=int(summary["steps_executed"]),
+                population_size=int(summary["population_size"]),
+                mature_count=int(summary["mature_count"]),
+                mean_equity=float(summary["mean_equity"]),
+                max_equity=float(summary["max_equity"]),
+                births_total=int(summary["births_total"]),
+                deaths_total=int(summary["deaths_total"]),
+                cryobank_archived=int(runner.cryobank.total_archived()),
+                config=cfg.model_dump(mode="json"),
+            )
+            summary["experiment_run_id"] = exp_rec["run_id"]
         if json_output:
             print(json.dumps(summary, indent=2))
         else:
@@ -273,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
             save_checkpoint_path=args.save_checkpoint,
             auto_checkpoint_steps=args.auto_checkpoint_steps,
             curriculum_symbols=args.curriculum_symbols,
+            track_experiment=args.track_experiment,
+            experiment_name=args.experiment_name,
             json_output=args.json,
         )
     except FileNotFoundError as exc:
