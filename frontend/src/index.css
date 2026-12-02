@@ -52,6 +52,7 @@ body {
   padding: 0;
   background-color: var(--bg);
   color: var(--text);
+  overflow-anchor: none;
   font-family:
     'Inter',
     system-ui,
@@ -498,14 +499,34 @@ input[type='range']:disabled {
 }
 
 .btn-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--surface-elevated);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 0.25rem 0.55rem;
+  padding: 0.3rem 0.6rem;
   font-size: 0.78rem;
   font-weight: 600;
+  line-height: 1.2;
   cursor: pointer;
+}
+
+.btn-chip svg {
+  flex-shrink: 0;
+}
+
+.btn-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.btn-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .btn-chip.is-active {
@@ -551,6 +572,7 @@ input[type='range']:disabled {
 /* Responsive semantic tables (modern-web-guidance: responsive-table) */
 .table-wrapper {
   overflow: auto;
+  overflow-anchor: none;
   max-inline-size: 100%;
   max-block-size: min(440px, 65vh);
   container-type: inline-size;
@@ -782,6 +804,14 @@ input[type='range']:disabled {
   position: absolute;
   inset: auto 0 0;
   border-block-end: 3px solid var(--accent);
+}
+
+.leaderboard-panel .table-wrapper {
+  height: min(420px, 55vh);
+}
+
+.ecology-panel .tabpanel-body {
+  min-height: 540px;
 }
 
 .tabpanel-body {

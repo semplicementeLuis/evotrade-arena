@@ -41,16 +41,20 @@ export function App() {
   const [inspectorLoading, setInspectorLoading] = useState<boolean>(false);
 
   const dataMode = telemetry?.data_mode ?? health?.data_mode ?? 'hybrid';
+  const activeSymbol = telemetry?.symbol ?? health?.symbol ?? 'BTC/USDT';
+  const autoLeaderBotId =
+    telemetry?.leaderboard?.[0]?.bot_id ?? telemetry?.bots?.[0]?.bot_id ?? null;
+  const effectiveFocusedBotId = selectedBotId ?? autoLeaderBotId;
 
-  // Keep dedicated trade history synced for the bot currently focused on the chart
+  // Hydrate past trade history immediately when focused bot changes; live trades merge at 12 Hz via WS
   useEffect(() => {
-    if (!selectedBotId) {
+    if (!effectiveFocusedBotId) {
       setFocusedBotDetail(null);
       return;
     }
     let cancelled = false;
     const loadFocused = async () => {
-      const detail = await fetchBotDetail(selectedBotId);
+      const detail = await fetchBotDetail(effectiveFocusedBotId);
       if (!cancelled) {
         setFocusedBotDetail(detail);
       }
@@ -58,12 +62,12 @@ export function App() {
     void loadFocused();
     const timer = window.setInterval(() => {
       void loadFocused();
-    }, 2500);
+    }, 3000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [selectedBotId, fetchBotDetail]);
+  }, [effectiveFocusedBotId, fetchBotDetail]);
 
   const loadInspectedBot = useCallback(
     async (botId: string) => {
@@ -105,6 +109,7 @@ export function App() {
           <div className="charts-column">
             <CandlestickPanel
               candles={candles}
+              activeSymbol={activeSymbol}
               recentTrades={telemetry?.recent_trades ?? []}
               focusedBotTrades={focusedBotDetail?.recent_trades}
               leaderboard={telemetry?.leaderboard ?? []}

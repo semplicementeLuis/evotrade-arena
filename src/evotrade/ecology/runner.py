@@ -294,7 +294,7 @@ class ArenaRunner:
         self._prev_regime: RegimeTag | None = None
         self._pending_decisions: BatchedDecisions | None = None
         self._pending_timings: list[TimingGenes] = []
-        self._recent_trades: deque[dict[str, Any]] = deque(maxlen=200)
+        self._recent_trades: deque[dict[str, Any]] = deque(maxlen=400)
         self._last_telemetry: dict[str, Any] = {}
         self._steps_executed: int = 0
         self._active_symbol: str = (
@@ -654,7 +654,7 @@ class ArenaRunner:
             "indicator_usage": self.population.indicator_distribution(),
             "genealogy": genealogy_events,
             "cryobank": self.cryobank.summary(),
-            "recent_trades": list(self._recent_trades)[-50:],
+            "recent_trades": list(self._recent_trades)[-150:],
             "controls": self.control_state.to_dict(),
         }
 

@@ -18,6 +18,7 @@ import { formatFixed } from '../utils/format';
 
 interface CandlestickPanelProps {
   candles: CandleBar[];
+  activeSymbol?: string;
   recentTrades: TradeEvent[];
   focusedBotTrades?: TradeEvent[];
   leaderboard: BotSummary[];
@@ -27,8 +28,32 @@ interface CandlestickPanelProps {
   onInspectBotId: (botId: string) => void;
 }
 
+const MAX_CACHED_TRADES_PER_BOT = 240;
+
+function tradeKey(t: TradeEvent): string {
+  return `${t.bot_id}:${t.step_idx}:${t.ts_ms}:${t.event_type}:${t.side}:${t.price.toFixed(6)}`;
+}
+
+function mergeTrades(existing: TradeEvent[], incoming: TradeEvent[]): TradeEvent[] {
+  const byKey = new Map<string, TradeEvent>();
+  for (const t of existing) {
+    byKey.set(tradeKey(t), t);
+  }
+  for (const t of incoming) {
+    byKey.set(tradeKey(t), t);
+  }
+  const merged = Array.from(byKey.values()).sort(
+    (a, b) => a.ts_ms - b.ts_ms || a.step_idx - b.step_idx,
+  );
+  if (merged.length > MAX_CACHED_TRADES_PER_BOT) {
+    return merged.slice(merged.length - MAX_CACHED_TRADES_PER_BOT);
+  }
+  return merged;
+}
+
 export function CandlestickPanel({
   candles,
+  activeSymbol,
   recentTrades,
   focusedBotTrades,
   leaderboard,
@@ -41,6 +66,7 @@ export function CandlestickPanel({
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const liveBotTradesRef = useRef<Map<string, TradeEvent[]>>(new Map());
 
   const activeBot = useMemo(() => {
     const pool = leaderboard.length > 0 ? leaderboard : allBots;
@@ -136,31 +162,54 @@ export function CandlestickPanel({
       return;
     }
 
-    const minTime = candleData[0].time;
-    const maxTime = candleData[candleData.length - 1].time;
+    const minTime = Number(candleData[0].time);
+    const maxTime = Number(candleData[candleData.length - 1].time);
     const targetId = activeBot?.bot_id;
 
-    const dedicatedMatches =
-      focusedBotTrades && targetId && focusedBotTrades.some((t) => t.bot_id === targetId)
-        ? focusedBotTrades.filter((t) => t.bot_id === targetId)
-        : null;
+    // Continuously merge BOTH hydrated bot history AND real-time 12 Hz WebSocket trades
+    const cache = liveBotTradesRef.current;
+    if (targetId) {
+      const prevCached = cache.get(targetId) ?? [];
+      const incomingForTarget: TradeEvent[] = [];
+      if (focusedBotTrades && focusedBotTrades.length > 0) {
+        for (const t of focusedBotTrades) {
+          if (t.bot_id === targetId) incomingForTarget.push(t);
+        }
+      }
+      for (const t of recentTrades) {
+        if (t.bot_id === targetId) incomingForTarget.push(t);
+      }
+      if (incomingForTarget.length > 0) {
+        cache.set(targetId, mergeTrades(prevCached, incomingForTarget));
+      }
+      // Keep cache map bounded across long sessions
+      if (cache.size > 32) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey && oldestKey !== targetId) {
+          cache.delete(oldestKey);
+        }
+      }
+    }
 
-    const filteredTrades =
-      dedicatedMatches && dedicatedMatches.length > 0
-        ? dedicatedMatches
-        : targetId
-          ? recentTrades.filter((t) => t.bot_id === targetId)
-          : recentTrades.slice(-20);
+    const rawTrades = targetId ? (cache.get(targetId) ?? []) : recentTrades.slice(-20);
 
-    const markers: SeriesMarker<Time>[] = filteredTrades
+    // Filter strictly to current active symbol & visible candle window (no clamping onto minTime)
+    const visibleTrades = rawTrades.filter((t) => {
+      if (activeSymbol && t.symbol && t.symbol !== activeSymbol) {
+        return false;
+      }
+      const sec = Math.floor(t.ts_ms / 1000);
+      return sec >= minTime && sec <= maxTime;
+    });
+
+    const markers: SeriesMarker<Time>[] = visibleTrades
       .map((t) => {
-        const rawSec = Math.floor(t.ts_ms / 1000) as UTCTimestamp;
-        const clampedSec = Math.max(minTime, Math.min(maxTime, rawSec)) as UTCTimestamp;
+        const barSec = Math.floor(t.ts_ms / 1000) as UTCTimestamp;
         const isOpen = t.event_type === 'open';
         if (isOpen) {
           const isLong = t.side >= 0;
           return {
-            time: clampedSec,
+            time: barSec,
             position: isLong ? 'belowBar' : 'aboveBar',
             color: isLong ? '#22c55e' : '#ef4444',
             shape: isLong ? 'arrowUp' : 'arrowDown',
@@ -176,7 +225,7 @@ export function CandlestickPanel({
                 ? 'LIQ'
                 : 'EXIT';
         return {
-          time: clampedSec,
+          time: barSec,
           position: t.side >= 0 ? 'aboveBar' : 'belowBar',
           color: t.realized_pnl >= 0 ? '#38bdf8' : '#f59e0b',
           shape: 'circle',
@@ -187,9 +236,16 @@ export function CandlestickPanel({
 
     markersPluginRef.current?.detach();
     markersPluginRef.current = createSeriesMarkers(series, markers);
-  }, [activeBot?.bot_id, candleData, focusedBotTrades, recentTrades]);
+  }, [activeBot?.bot_id, activeSymbol, candleData, focusedBotTrades, recentTrades]);
 
-  const selectableBots = leaderboard.length > 0 ? leaderboard : allBots.slice(0, 12);
+  const selectableBots = useMemo(() => {
+    const base = leaderboard.length > 0 ? leaderboard : allBots.slice(0, 12);
+    if (selectedBotId && !base.some((b) => b.bot_id === selectedBotId)) {
+      const found = allBots.find((b) => b.bot_id === selectedBotId);
+      if (found) return [found, ...base];
+    }
+    return base;
+  }, [allBots, leaderboard, selectedBotId]);
 
   return (
     <section className="panel chart-panel" aria-label="Grafico candele 1m e operazioni top bot">
