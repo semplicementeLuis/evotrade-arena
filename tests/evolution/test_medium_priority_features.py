@@ -242,3 +242,83 @@ def test_dashboard_api_meta_portfolio_experiments_paper_and_alerts(tmp_path: Pat
         r_test = client.post("/api/alerts/test")
         assert r_test.status_code == 200
         assert len(client.get("/api/alerts/status").json()["history"]) >= 1
+
+
+def test_real_historical_preset_and_download_history_resumable(tmp_path: Path) -> None:
+    from scripts.download_history import download_symbol_history
+
+    from evotrade.core.config import load_config
+    from evotrade.data.feed_manager import MarketDataFeed
+
+    cfg = load_config("configs/real_historical.yaml")
+    assert cfg.data.mode == "historical_only"
+    assert cfg.data.exhaustion_policy == "stop"
+    assert cfg.data.curriculum_symbols == ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
+
+    feed = MarketDataFeed.from_config(cfg, seed=42)
+    s0 = feed.next_step()
+    assert s0.source_mode == "historical"
+    assert s0.regime_tag is not None
+
+    # Mock CCXT exchange for incremental chunked download + cache resume
+    now_ms = 1_736_917_200_000 + 2 * 86_400_000
+
+    class _FakeExchange:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def fetch_ohlcv(
+            self,
+            symbol: str,
+            timeframe: str = "1m",
+            since: int = 0,
+            limit: int = 1000,
+        ) -> list[list[float]]:
+            _ = (symbol, timeframe)
+            self.calls += 1
+            rows: list[list[float]] = []
+            for k in range(min(limit, 720)):
+                ts = since + k * 60_000
+                if ts + 60_000 > now_ms:
+                    break
+                px = 100.0 + 0.01 * k
+                rows.append([float(ts), px, px + 0.2, px - 0.2, px + 0.05, 25.0])
+            return rows
+
+        def fetch_funding_rate_history(
+            self,
+            symbol: str,
+            since: int = 0,
+            limit: int = 1000,
+        ) -> list[dict[str, float]]:
+            _ = (symbol, limit)
+            boundary = ((since // 28_800_000) + 1) * 28_800_000
+            return [{"timestamp": float(boundary), "fundingRate": 0.00015}]
+
+    fake_ex = _FakeExchange()
+    res1 = download_symbol_history(
+        symbol="BTC/USDT",
+        days=2,
+        chunk_days=1,
+        cache_dir=tmp_path,
+        now_ms=now_ms,
+        exchange_client=fake_ex,
+        quiet=True,
+    )
+    assert res1["total_bars"] > 1000
+    assert res1["funding_points_applied"] >= 1
+    assert Path(res1["cache_path"]).is_file()
+    calls_after_first = fake_ex.calls
+
+    # Second run with same range skips already-cached chunks cleanly
+    res2 = download_symbol_history(
+        symbol="BTC/USDT",
+        days=2,
+        chunk_days=1,
+        cache_dir=tmp_path,
+        now_ms=now_ms,
+        exchange_client=fake_ex,
+        quiet=True,
+    )
+    assert res2["fetched_bars"] == 0
+    assert fake_ex.calls == calls_after_first

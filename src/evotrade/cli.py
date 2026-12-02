@@ -50,6 +50,13 @@ def _build_top_parser() -> argparse.ArgumentParser:
     )
     val_p.add_argument("-h", "--help", action="store_true", help="Show validate help message.")
 
+    dl_p = sub.add_parser(
+        "download",
+        help="Download multi-month real historical 1m OHLCV + 8h funding data into local cache.",
+        add_help=False,
+    )
+    dl_p.add_argument("-h", "--help", action="store_true", help="Show download help message.")
+
     return parser
 
 
@@ -73,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
         return _load_script_main("benchmark_turbo.py")(rest)
     if cmd == "validate":
         return _load_script_main("validate_and_export.py")(rest)
+    if cmd == "download":
+        return _load_script_main("download_history.py")(rest)
     if cmd.startswith("-"):
         return _load_script_main("run_arena.py")(args_list)
 
