@@ -573,6 +573,14 @@ input[type='range']:disabled {
   background: var(--surface-elevated);
 }
 
+.arena-table thead th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 3;
+  background: var(--surface-elevated);
+  border-inline-end: 1px solid rgba(51, 65, 85, 0.65);
+}
+
 .arena-table th,
 .arena-table td {
   padding: 0.55rem 0.75rem;
@@ -584,6 +592,7 @@ input[type='range']:disabled {
   position: sticky;
   inset-inline-start: 0;
   background: var(--surface);
+  border-inline-end: 1px solid rgba(51, 65, 85, 0.65);
   z-index: 1;
   font-weight: 600;
 }
@@ -592,14 +601,22 @@ input[type='range']:disabled {
   cursor: pointer;
 }
 
-.arena-table tbody tr:hover td,
-.arena-table tbody tr:hover th {
+.arena-table tbody tr:hover td {
   background: rgba(56, 189, 248, 0.08);
 }
 
-.arena-table tbody tr.row-selected td,
-.arena-table tbody tr.row-selected th {
+.arena-table tbody tr:hover th {
+  background-color: var(--surface);
+  background-image: linear-gradient(rgba(56, 189, 248, 0.08), rgba(56, 189, 248, 0.08));
+}
+
+.arena-table tbody tr.row-selected td {
   background: rgba(56, 189, 248, 0.16);
+}
+
+.arena-table tbody tr.row-selected th {
+  background-color: var(--surface);
+  background-image: linear-gradient(rgba(56, 189, 248, 0.16), rgba(56, 189, 248, 0.16));
 }
 
 .empty-cell {
