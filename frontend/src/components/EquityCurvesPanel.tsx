@@ -59,6 +59,9 @@ export function EquityCurvesPanel({ curves }: EquityCurvesPanelProps) {
         borderColor: 'rgba(148, 163, 184, 0.25)',
         timeVisible: true,
         secondsVisible: false,
+        fixLeftEdge: true,
+        fixRightEdge: true,
+        rightOffset: 0,
       },
       width: el.clientWidth || 640,
       height: el.clientHeight || 280,
@@ -81,6 +84,7 @@ export function EquityCurvesPanel({ curves }: EquityCurvesPanelProps) {
         const { width, height } = entry.contentRect;
         if (width > 0 && height > 0) {
           chart.applyOptions({ width: Math.floor(width), height: Math.floor(height) });
+          chart.timeScale().fitContent();
         }
       }
     });
@@ -108,6 +112,7 @@ export function EquityCurvesPanel({ curves }: EquityCurvesPanelProps) {
       }
       series.setData(lineData);
     }
+    chartRef.current?.timeScale().fitContent();
   }, [metric, normalizedCurves]);
 
   return (
