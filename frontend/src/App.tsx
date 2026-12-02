@@ -7,6 +7,7 @@ import { EquityCurvesPanel } from './components/EquityCurvesPanel';
 import { HeaderBar } from './components/HeaderBar';
 import { KpiStrip } from './components/KpiStrip';
 import { LeaderboardTable } from './components/LeaderboardTable';
+import { RoundBanner } from './components/RoundBanner';
 import { useArenaStream } from './hooks/useArenaStream';
 import type { BotDetailResponse } from './types/telemetry';
 
@@ -21,6 +22,7 @@ export function App() {
     checkpoints,
     checkpointBusy,
     checkpointNotice,
+    roundsBusy,
     validationStatus,
     controlError,
     clearControlError,
@@ -28,6 +30,8 @@ export function App() {
     setSpeed,
     setMutationRates,
     setSyntheticParams,
+    configureRounds,
+    completeRoundTurbo,
     triggerValidation,
     refreshFinalists,
     buildMetaPortfolio,
@@ -107,11 +111,23 @@ export function App() {
       <main className="arena-main">
         <KpiStrip telemetry={telemetry} />
 
+        <RoundBanner
+          roundStatus={telemetry?.round_status}
+          measuredSps={health?.measured_steps_per_sec}
+          busy={roundsBusy}
+          onCompleteTurbo={() => {
+            void completeRoundTurbo();
+          }}
+        />
+
         <div className="primary-grid">
           <div className="charts-column">
             <CandlestickPanel
               candles={candles}
               activeSymbol={activeSymbol}
+              activeTimeframe={
+                telemetry?.round_status?.enabled ? telemetry.round_status.timeframe : '1m'
+              }
               recentTrades={telemetry?.recent_trades ?? []}
               focusedBotTrades={focusedBotDetail?.recent_trades}
               leaderboard={telemetry?.leaderboard ?? []}
@@ -128,6 +144,9 @@ export function App() {
               controls={telemetry?.controls ?? health?.controls}
               syntheticParams={telemetry?.synthetic_params ?? health?.synthetic_params}
               dataMode={dataMode}
+              roundStatus={telemetry?.round_status}
+              measuredSps={health?.measured_steps_per_sec}
+              roundsBusy={roundsBusy}
               controlError={controlError}
               checkpoints={checkpoints}
               checkpointBusy={checkpointBusy}
@@ -144,6 +163,9 @@ export function App() {
               }}
               onSetSynthetic={(params) => {
                 void setSyntheticParams(params);
+              }}
+              onConfigureRounds={(payload) => {
+                void configureRounds(payload);
               }}
               onSaveCheckpoint={(name) => {
                 void saveCheckpoint(name);
@@ -169,6 +191,7 @@ export function App() {
           vitalStats={telemetry?.vital_stats}
           genealogy={telemetry?.genealogy ?? []}
           cryobank={telemetry?.cryobank}
+          roundStatus={telemetry?.round_status}
           validationStatus={validationStatus}
           finalists={finalists}
           metaPortfolio={metaPortfolio}

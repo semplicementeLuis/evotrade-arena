@@ -163,6 +163,106 @@ export interface ArenaTelemetry {
   recent_trades: TradeEvent[];
   controls: ControlsState;
   synthetic_params?: SyntheticParamsState;
+  round_status?: RoundStatus;
+}
+
+export interface RoundEstimate {
+  timeframe: string;
+  bar_interval_ms: number;
+  period_days: number;
+  bars_per_round: number;
+  steps_per_sec: number;
+  estimated_seconds: number;
+  estimated_human: string;
+  turbo: boolean;
+  warnings: string[];
+}
+
+export interface SymbolAvailability {
+  bars: number;
+  days: number;
+  first_date: string;
+  last_date: string;
+  source: string;
+  train_bars: number;
+  oos_holdout_bars: number;
+}
+
+export interface RoundHistoryRecord {
+  round_number: number;
+  symbol: string;
+  timeframe: string;
+  window_start: string;
+  window_end: string;
+  effective_days: number;
+  bars_executed: number;
+  dominant_regime: string;
+  survivors_count: number;
+  eliminated_count: number;
+  population_size: number;
+  mean_equity: number;
+  max_equity: number;
+  best_bot_id: string;
+  best_breed: string;
+  best_fitness: number;
+  duration_sec: number;
+  data_source: string;
+}
+
+export interface BotCareerSummary {
+  bot_id: string;
+  breed: string;
+  genome_hash: string;
+  rounds_played: number;
+  rounds_survived: number;
+  avg_fitness: number;
+  best_equity: number;
+  last_equity: number;
+  last_round: number;
+}
+
+export interface RoundStatus {
+  enabled: boolean;
+  round_number: number;
+  symbol: string;
+  timeframe: string;
+  bar_interval_ms: number;
+  period_days: number;
+  effective_days: number;
+  window_start: string;
+  window_end: string;
+  data_source: string;
+  bars_done: number;
+  bars_total: number;
+  progress_pct: number;
+  alive_count: number;
+  eliminated_count: number;
+  population_size: number;
+  eta_seconds: number;
+  turbo_round: boolean;
+  infinite_rounds: boolean;
+  symbols: string[];
+  holdout_oos_days: number;
+  elite_pct: number;
+  explorer_pct: number;
+  estimate?: RoundEstimate;
+  availability: Record<string, SymbolAvailability>;
+  history: RoundHistoryRecord[];
+  top_careers: BotCareerSummary[];
+}
+
+export interface RoundsConfigurePayload {
+  enabled?: boolean;
+  timeframe?: string;
+  period_days?: number;
+  symbols?: string[];
+  holdout_oos_days?: number;
+  warmup_bars?: number;
+  elite_pct?: number;
+  explorer_pct?: number;
+  turbo_round?: boolean;
+  infinite_rounds?: boolean;
+  restart_now?: boolean;
 }
 
 export interface WsFrame {
@@ -187,6 +287,8 @@ export interface HealthResponse {
   step_idx: number;
   schema_hash: string;
   exhausted: boolean;
+  measured_steps_per_sec?: number;
+  rounds_enabled?: boolean;
   controls: ControlsState;
   synthetic_params: SyntheticParamsState;
 }

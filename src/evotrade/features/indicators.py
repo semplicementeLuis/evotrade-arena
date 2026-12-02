@@ -380,9 +380,13 @@ class CausalIndicatorEngine:
         h: float,
         lo: float,
         c: float,
+        bar_interval_ms: int = 60_000,
     ) -> None:
-        # 15m quarter-hour causal bar tracking
-        qtr_start = (ts_ms // _QTR_MS) * _QTR_MS
+        # Relative higher timeframes: 15x and 60x base bar (exact 15m and 1h when base=1m)
+        qtr_ms = _QTR_MS if bar_interval_ms == 60_000 else 15 * bar_interval_ms
+        hour_ms = _HOUR_MS if bar_interval_ms == 60_000 else 60 * bar_interval_ms
+
+        qtr_start = (ts_ms // qtr_ms) * qtr_ms
         if self._qtr_bucket_start is None:
             self._qtr_bucket_start = qtr_start
             self._qtr_open = o
@@ -403,12 +407,11 @@ class CausalIndicatorEngine:
                 self._qtr_low = lo
             self._qtr_close = c
 
-        if close_ts_ms >= self._qtr_bucket_start + _QTR_MS:
+        if close_ts_ms >= self._qtr_bucket_start + qtr_ms:
             self._finalize_qtr_bar(self._qtr_high, self._qtr_low, self._qtr_close)
             self._qtr_bucket_start = None
 
-        # 1h causal bar tracking
-        h1_start = (ts_ms // _HOUR_MS) * _HOUR_MS
+        h1_start = (ts_ms // hour_ms) * hour_ms
         if self._1h_bucket_start is None:
             self._1h_bucket_start = h1_start
             self._1h_open = o
@@ -429,7 +432,7 @@ class CausalIndicatorEngine:
                 self._1h_low = lo
             self._1h_close = c
 
-        if close_ts_ms >= self._1h_bucket_start + _HOUR_MS:
+        if close_ts_ms >= self._1h_bucket_start + hour_ms:
             self._finalize_1h_bar(self._1h_high, self._1h_low, self._1h_close)
             self._1h_bucket_start = None
 
@@ -749,8 +752,16 @@ class CausalIndicatorEngine:
         out[_IDX_TOD_SIN] = math.sin(angle)
         out[_IDX_TOD_COS] = math.cos(angle)
 
-        # Higher-timeframe (15m & 1h closed bars) + orderflow imbalance + funding rate trend
-        self._ingest_htf_candle(candle.ts_ms, candle.close_ts_ms, o, h, lo, c)
+        # Higher-timeframe (15x & 60x closed bars) + orderflow imbalance + funding rate trend
+        self._ingest_htf_candle(
+            candle.ts_ms,
+            candle.close_ts_ms,
+            o,
+            h,
+            lo,
+            c,
+            bar_interval_ms=candle.interval_ms,
+        )
         out[_IDX_HTF_QTR_RET_1] = self._cached_qtr[0]
         out[_IDX_HTF_QTR_EMA_DIST] = self._cached_qtr[1]
         out[_IDX_HTF_QTR_RSI_14] = self._cached_qtr[2]

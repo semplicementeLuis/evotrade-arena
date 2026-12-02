@@ -17,6 +17,7 @@ if str(_SRC_ROOT) not in sys.path:
 
 from evotrade.core.config import ArenaConfig, load_config  # noqa: E402
 from evotrade.data.feed_manager import MarketDataFeed  # noqa: E402
+from evotrade.ecology.rounds import EpisodicRoundEngine  # noqa: E402
 from evotrade.ecology.runner import ArenaRunner  # noqa: E402
 from evotrade.ecology.tracker import ExperimentTracker  # noqa: E402
 
@@ -43,6 +44,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Number of 1m steps to execute in headless_turbo mode (default: 200).",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=None,
+        help="Number of episodic rounds to run in headless_turbo mode (enables rounds mode).",
+    )
+    parser.add_argument(
+        "--timeframe",
+        type=str,
+        default=None,
+        help="Candle timeframe override for rounds mode (e.g. 1m, 5m, 10m, 15m, 1h, 4h, 1d).",
+    )
+    parser.add_argument(
+        "--period-days",
+        type=float,
+        default=None,
+        help="Round period in days override for rounds mode (e.g. 7, 30, 90).",
     )
     parser.add_argument(
         "--host",
@@ -130,6 +149,9 @@ def run_arena(
     config_path: Path | str | None = None,
     mode: str | None = None,
     steps: int | None = None,
+    rounds_count: int | None = None,
+    timeframe: str | None = None,
+    period_days: float | None = None,
     host: str | None = None,
     port: int | None = None,
     device: str | None = None,
@@ -162,12 +184,19 @@ def run_arena(
         overrides["server.ws_hz"] = float(ws_hz)
     if auto_checkpoint_steps is not None:
         overrides["server.auto_checkpoint_steps"] = int(auto_checkpoint_steps)
+    if rounds_count is not None and rounds_count > 0:
+        overrides["rounds.enabled"] = True
+    if timeframe is not None:
+        overrides["rounds.timeframe"] = str(timeframe)
+    if period_days is not None:
+        overrides["rounds.period_days"] = float(period_days)
     if curriculum_symbols:
         syms = [s.strip() for s in curriculum_symbols.split(",") if s.strip()]
         if syms:
             overrides["data.curriculum_symbols"] = syms
             overrides["data.symbol"] = syms[0]
             overrides["sim.symbol"] = syms[0]
+            overrides["rounds.symbols"] = syms
 
     resolved_path: Path | None
     if config_path is not None:
@@ -197,12 +226,20 @@ def run_arena(
             runner.load_checkpoint(resume_path)
         t0 = time.perf_counter()
         exhausted = False
-        for _ in range(eff_steps):
-            try:
-                runner.step()
-            except StopIteration:
-                exhausted = True
-                break
+        rounds_summary: dict[str, Any] | None = None
+        if cfg.rounds.enabled and (rounds_count is not None or steps is None):
+            n_rounds = int(rounds_count) if rounds_count is not None else 3
+            engine = EpisodicRoundEngine(runner, cfg.rounds)
+            for _ in range(max(1, n_rounds)):
+                engine.complete_current_round_turbo()
+            rounds_summary = engine.get_status()
+        else:
+            for i in range(eff_steps):
+                try:
+                    runner.step(publish_telemetry=(i == eff_steps - 1))
+                except StopIteration:
+                    exhausted = True
+                    break
         elapsed_sec = max(1e-9, time.perf_counter() - t0)
         saved_ckpt: dict[str, Any] | None = None
         if save_checkpoint_path is not None:
@@ -227,6 +264,9 @@ def run_arena(
         }
         if saved_ckpt is not None:
             summary["checkpoint"] = saved_ckpt
+        if rounds_summary is not None:
+            summary["rounds_completed"] = len(rounds_summary.get("history", []))
+            summary["rounds_history"] = rounds_summary.get("history", [])
         if track_experiment:
             tracker = ExperimentTracker()
             exp_rec = tracker.record_run(
@@ -297,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config,
             mode=args.mode,
             steps=args.steps,
+            rounds_count=args.rounds,
+            timeframe=args.timeframe,
+            period_days=args.period_days,
             host=args.host,
             port=args.port,
             device=args.device,

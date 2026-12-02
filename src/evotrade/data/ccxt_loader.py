@@ -17,13 +17,11 @@ from evotrade.data.cache import (
     upsert_cache,
     validate_ohlcv_df,
 )
+from evotrade.data.timeframe_utils import NATIVE_TIMEFRAME_MS
 
 logger = logging.getLogger(__name__)
 
-_TIMEFRAME_MS: dict[str, int] = {
-    "1m": 60_000,
-    "5m": 300_000,
-}
+_TIMEFRAME_MS: dict[str, int] = dict(NATIVE_TIMEFRAME_MS)
 _FUNDING_INTERVAL_MS = 28_800_000
 
 
@@ -83,16 +81,39 @@ class CCXTHistoricalLoader:
             raise last_exc
         raise RuntimeError("Unexpected retry exit")
 
+    def fetch_earliest_timestamp(
+        self,
+        symbol: str,
+        timeframe: str = "1h",
+    ) -> int | None:
+        """Query the exchange for the earliest available candle timestamp of `symbol`."""
+        exchange = self._get_exchange()
+        ccxt_sym = to_ccxt_symbol(symbol, self.exchange_id)
+        batch = self._call_with_retry(
+            exchange.fetch_ohlcv,
+            ccxt_sym,
+            timeframe=timeframe,
+            since=0,
+            limit=1,
+        )
+        if not batch:
+            return None
+        return int(batch[0][0])
+
     def fetch_ohlcv_range(
         self,
         symbol: str,
-        timeframe: Literal["1m", "5m"] = "1m",
+        timeframe: str = "1m",
         start_ms: int = 0,
         end_ms: int = 0,
         limit_per_call: int = 1000,
         now_ms: int | None = None,
     ) -> pd.DataFrame:
         """Paginate public OHLCV bars in [start_ms, end_ms], dropping incomplete live candles."""
+        if timeframe not in _TIMEFRAME_MS:
+            raise ValueError(
+                f"Unsupported CCXT timeframe {timeframe!r}; expected one of {sorted(_TIMEFRAME_MS)}"
+            )
         interval_ms = _TIMEFRAME_MS[timeframe]
         exchange = self._get_exchange()
         ccxt_sym = to_ccxt_symbol(symbol, self.exchange_id)
@@ -230,12 +251,16 @@ class CCXTHistoricalLoader:
     def load_or_fetch(
         self,
         symbol: str,
-        timeframe: Literal["1m", "5m"] = "1m",
+        timeframe: str = "1m",
         start_ms: int | None = None,
         end_ms: int | None = None,
         force_refresh: bool = False,
     ) -> pd.DataFrame:
         """Load from local cache, optionally fetch live via CCXT, or fall back offline."""
+        if timeframe not in _TIMEFRAME_MS:
+            raise ValueError(
+                f"Unsupported CCXT timeframe {timeframe!r}; expected one of {sorted(_TIMEFRAME_MS)}"
+            )
         interval_ms = _TIMEFRAME_MS[timeframe]
         c_path = cache_path(
             self.cache_dir, self.exchange_id, symbol, timeframe=timeframe, fmt=self.cache_format

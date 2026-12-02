@@ -217,6 +217,32 @@ class AlertConfigRequest(BaseModel):
     notify_on_crash_regime: bool | None = None
 
 
+class RoundsConfigureRequest(BaseModel):
+    """Request payload for enabling or reconfiguring Infinite Episodic Rounds mode."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    timeframe: str | None = Field(default=None, min_length=2, max_length=16)
+    period_days: float | None = Field(default=None, ge=0.25, le=1825.0)
+    symbols: list[str] | None = Field(default=None, min_length=1, max_length=16)
+    holdout_oos_days: float | None = Field(default=None, ge=0.0, le=365.0)
+    warmup_bars: int | None = Field(default=None, ge=0, le=500)
+    elite_pct: float | None = Field(default=None, ge=0.05, le=0.50)
+    explorer_pct: float | None = Field(default=None, ge=0.0, le=0.40)
+    turbo_round: bool | None = None
+    infinite_rounds: bool | None = None
+    restart_now: bool = True
+
+    @model_validator(mode="after")
+    def _validate_finite(self) -> RoundsConfigureRequest:
+        for name in ("period_days", "holdout_oos_days", "elite_pct", "explorer_pct"):
+            val = getattr(self, name)
+            if val is not None:
+                _require_finite(val, name)
+        return self
+
+
 class ValidationStatusResponse(BaseModel):
     """Status payload for background 3-stage validation and finalist export."""
 
@@ -245,5 +271,7 @@ class HealthResponse(BaseModel):
     step_idx: int
     schema_hash: str
     exhausted: bool
+    measured_steps_per_sec: float = 0.0
+    rounds_enabled: bool = False
     controls: dict[str, Any]
     synthetic_params: dict[str, Any]

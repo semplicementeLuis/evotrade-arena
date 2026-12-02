@@ -662,6 +662,8 @@ class ArenaRunner:
         self,
         step_view: MarketStepView | None = None,
         regime_tag: RegimeTag | None = None,
+        *,
+        publish_telemetry: bool = True,
     ) -> dict[str, Any]:
         """Advance the causal ecosystem by one 1m step t -> t+1."""
         if step_view is None:
@@ -814,6 +816,9 @@ class ArenaRunner:
             ckpt_path = Path(self.config.server.checkpoint_dir) / "auto_latest.json.gz"
             self.save_checkpoint(ckpt_path, name="auto_latest")
 
+        if not publish_telemetry:
+            return {}
+
         tel = self._build_telemetry(
             step_view=step_view,
             regime=eff_regime,
@@ -825,8 +830,9 @@ class ArenaRunner:
 
     def run_steps(self, n_steps: int) -> dict[str, Any]:
         """Execute `n_steps` unthrottled causal steps (Headless Turbo)."""
-        for _ in range(max(0, int(n_steps))):
-            self.step()
+        total = max(0, int(n_steps))
+        for i in range(total):
+            self.step(publish_telemetry=(i == total - 1))
         return self.get_telemetry()
 
     run_headless_turbo = run_steps

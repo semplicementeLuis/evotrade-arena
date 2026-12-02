@@ -635,9 +635,13 @@ class PopulationManager:
         if remaining_cryo:
             current_counts = self.breed_counts()
             replaced_set = set(replaced_slots)
-            # Candidates eligible for displacement: existing bots not just spawned this step
+            # Candidates eligible for displacement: non-profitable bots not just spawned this step
+            # (protects winning strategies from artificial mid-run equity drops/jumps)
+            init_cap = float(self.config.sim.initial_capital)
             candidates = [
-                b for b in self.bots if b.slot_idx not in replaced_set
+                b
+                for b in self.bots
+                if b.slot_idx not in replaced_set and float(b.account.equity) < init_cap
             ]
             candidates.sort(key=lambda b: (b.mature, b.fitness, b.account.equity, b.slot_idx))
             for entry in remaining_cryo:

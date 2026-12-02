@@ -4,12 +4,14 @@ import type {
   FinalistSummary,
   GenealogyEvent,
   MetaPortfolioManifest,
+  RoundStatus,
   ValidationStatusResponse,
   VitalStats,
 } from '../types/telemetry';
 import { formatFixed, safeNum } from '../utils/format';
 import { ExperimentsPanel } from './ExperimentsPanel';
 import { PaperTradingPanel } from './PaperTradingPanel';
+import { RoundsHistoryPanel } from './RoundsHistoryPanel';
 import { ValidationPanel } from './ValidationPanel';
 
 interface EcologyTabsProps {
@@ -17,6 +19,7 @@ interface EcologyTabsProps {
   vitalStats: VitalStats | undefined;
   genealogy: GenealogyEvent[];
   cryobank: CryobankSummary | undefined;
+  roundStatus: RoundStatus | undefined;
   validationStatus: ValidationStatusResponse;
   finalists: FinalistSummary[];
   metaPortfolio: MetaPortfolioManifest | null;
@@ -25,10 +28,18 @@ interface EcologyTabsProps {
   onBuildMetaPortfolio: (weighting: 'risk_parity' | 'dsr' | 'equal') => void;
 }
 
-type TabId = 'indicators' | 'genealogy' | 'cryobank' | 'validation' | 'paper' | 'experiments';
+type TabId =
+  | 'indicators'
+  | 'rounds'
+  | 'genealogy'
+  | 'cryobank'
+  | 'validation'
+  | 'paper'
+  | 'experiments';
 
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: 'indicators', label: 'Indicatori & Mortalità' },
+  { id: 'rounds', label: 'Round & Carriera' },
   { id: 'genealogy', label: 'Genealogia & Eventi' },
   { id: 'cryobank', label: 'Cryobank Multi-Regime' },
   { id: 'validation', label: 'Validazione & Finalisti' },
@@ -41,6 +52,7 @@ export function EcologyTabs({
   vitalStats,
   genealogy,
   cryobank,
+  roundStatus,
   validationStatus,
   finalists,
   metaPortfolio,
@@ -142,6 +154,17 @@ export function EcologyTabs({
                 </ul>
               )}
             </div>
+          </div>
+        </div>
+
+        <div
+          role="tabpanel"
+          id="panel-rounds"
+          aria-labelledby="tab-rounds"
+          hidden={activeTab !== 'rounds'}
+        >
+          <div className="tabpanel-body">
+            <RoundsHistoryPanel roundStatus={roundStatus} />
           </div>
         </div>
 

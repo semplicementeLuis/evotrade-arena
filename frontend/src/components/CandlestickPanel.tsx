@@ -19,6 +19,7 @@ import { formatFixed } from '../utils/format';
 interface CandlestickPanelProps {
   candles: CandleBar[];
   activeSymbol?: string;
+  activeTimeframe?: string;
   recentTrades: TradeEvent[];
   focusedBotTrades?: TradeEvent[];
   leaderboard: BotSummary[];
@@ -54,6 +55,7 @@ function mergeTrades(existing: TradeEvent[], incoming: TradeEvent[]): TradeEvent
 export function CandlestickPanel({
   candles,
   activeSymbol,
+  activeTimeframe = '1m',
   recentTrades,
   focusedBotTrades,
   leaderboard,
@@ -248,10 +250,13 @@ export function CandlestickPanel({
   }, [allBots, leaderboard, selectedBotId]);
 
   return (
-    <section className="panel chart-panel" aria-label="Grafico candele 1m e operazioni top bot">
+    <section
+      className="panel chart-panel"
+      aria-label={`Grafico candele ${activeTimeframe} e operazioni top bot`}
+    >
       <div className="panel-header">
         <div>
-          <h2>Grafico Live 1m &amp; Segnali Bot</h2>
+          <h2>Grafico Live {activeTimeframe} &amp; Segnali Bot</h2>
           <p className="panel-sub">
             {activeBot
               ? `Focus: ${activeBot.bot_id} (${activeBot.breed}) · Equity ${formatFixed(activeBot.equity, 2)} USDT`

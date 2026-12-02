@@ -8,6 +8,8 @@ import type {
   FinalistSummary,
   HealthResponse,
   MetaPortfolioManifest,
+  RoundStatus,
+  RoundsConfigurePayload,
   SyntheticParamsState,
   ValidationStatusResponse,
   WsFrame,
@@ -83,6 +85,7 @@ export function useArenaStream() {
   const [checkpoints, setCheckpoints] = useState<CheckpointSummary[]>([]);
   const [checkpointBusy, setCheckpointBusy] = useState<boolean>(false);
   const [checkpointNotice, setCheckpointNotice] = useState<string | null>(null);
+  const [roundsBusy, setRoundsBusy] = useState<boolean>(false);
   const [validationStatus, setValidationStatus] = useState<ValidationStatusResponse>({
     status: 'idle',
     started_at: null,
@@ -436,6 +439,50 @@ export function useArenaStream() {
     [],
   );
 
+  const configureRounds = useCallback(
+    async (payload: RoundsConfigurePayload) => {
+      setControlError(null);
+      setRoundsBusy(true);
+      try {
+        const status = await postJson<RoundStatus>(
+          '/api/rounds/configure',
+          payload as unknown as Record<string, unknown>,
+        );
+        setTelemetry((prev) => (prev ? { ...prev, round_status: status } : prev));
+        const stateResp = await fetch('/api/state');
+        if (stateResp.ok) {
+          const stateData = (await stateResp.json()) as ArenaTelemetry;
+          applyFramePayload('snapshot', stateData);
+        }
+        await refreshHealth();
+      } catch (err) {
+        setControlError(err instanceof Error ? err.message : 'Errore configurazione Round');
+      } finally {
+        setRoundsBusy(false);
+      }
+    },
+    [applyFramePayload, refreshHealth],
+  );
+
+  const completeRoundTurbo = useCallback(async () => {
+    setControlError(null);
+    setRoundsBusy(true);
+    try {
+      const status = await postJson<RoundStatus>('/api/rounds/complete-turbo', {});
+      setTelemetry((prev) => (prev ? { ...prev, round_status: status } : prev));
+      const stateResp = await fetch('/api/state');
+      if (stateResp.ok) {
+        const stateData = (await stateResp.json()) as ArenaTelemetry;
+        applyFramePayload('snapshot', stateData);
+      }
+      await refreshHealth();
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : 'Errore completamento Turbo Round');
+    } finally {
+      setRoundsBusy(false);
+    }
+  }, [applyFramePayload, refreshHealth]);
+
   const fetchBotDetail = useCallback(async (botId: string): Promise<BotDetailResponse | null> => {
     try {
       const resp = await fetch(`/api/bots/${encodeURIComponent(botId)}`);
@@ -456,6 +503,7 @@ export function useArenaStream() {
     checkpoints,
     checkpointBusy,
     checkpointNotice,
+    roundsBusy,
     validationStatus,
     controlError,
     clearControlError: () => setControlError(null),
@@ -463,6 +511,8 @@ export function useArenaStream() {
     setSpeed,
     setMutationRates,
     setSyntheticParams,
+    configureRounds,
+    completeRoundTurbo,
     triggerValidation,
     refreshFinalists,
     buildMetaPortfolio,

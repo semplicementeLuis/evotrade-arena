@@ -31,6 +31,7 @@ from .schemas import (
     MutationControlRequest,
     PaperStartRequest,
     PauseControlRequest,
+    RoundsConfigureRequest,
     SpeedControlRequest,
     SyntheticControlRequest,
     ValidationRunRequest,
@@ -269,6 +270,46 @@ def create_app(
     @app.post("/api/alerts/test")
     def api_alerts_test() -> dict[str, Any]:
         return controller.send_test_alert()
+
+    @app.get("/api/rounds/status")
+    def api_rounds_status() -> JSONResponse:
+        sanitized = _sanitize_json_value(controller.get_round_status())
+        return JSONResponse(content=json.loads(json.dumps(sanitized, allow_nan=False)))
+
+    @app.get("/api/rounds/estimate")
+    def api_rounds_estimate(
+        period_days: float = 30.0,
+        timeframe: str = "15m",
+        turbo: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            return controller.estimate_round(
+                period_days=period_days,
+                timeframe=timeframe,
+                turbo=turbo,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rounds/configure")
+    def api_rounds_configure(body: RoundsConfigureRequest) -> JSONResponse:
+        try:
+            status = controller.configure_rounds(body)
+            sanitized = _sanitize_json_value(status)
+            return JSONResponse(content=json.loads(json.dumps(sanitized, allow_nan=False)))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rounds/complete-turbo")
+    def api_rounds_complete_turbo() -> JSONResponse:
+        try:
+            status = controller.complete_round_turbo()
+            sanitized = _sanitize_json_value(status)
+            return JSONResponse(content=json.loads(json.dumps(sanitized, allow_nan=False)))
+        except UnsupportedModeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/control/pause")
     def api_control_pause(body: PauseControlRequest) -> dict[str, Any]:

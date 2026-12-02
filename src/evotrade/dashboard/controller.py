@@ -15,14 +15,16 @@ import numpy as np
 
 from evotrade.breeds.genome_ops import genome_hash
 from evotrade.breeds.registry import create_agent
-from evotrade.core.config import ArenaConfig, SyntheticParamsConfig
+from evotrade.core.config import ArenaConfig, RoundsConfig, SyntheticParamsConfig
 from evotrade.core.interfaces import BaseAgent
+from evotrade.data.timeframe_utils import estimate_round_duration, normalize_timeframe
 from evotrade.ecology.checkpoint import (
     list_checkpoints as list_saved_checkpoints,
 )
 from evotrade.ecology.checkpoint import (
     sanitize_checkpoint_name,
 )
+from evotrade.ecology.rounds import EpisodicRoundEngine
 from evotrade.ecology.runner import ArenaRunner
 from evotrade.ecology.tracker import ExperimentTracker
 from evotrade.export.exporter import list_exported_finalists, select_and_export_finalists
@@ -37,6 +39,7 @@ from .schemas import (
     ExperimentSnapshotRequest,
     MetaPortfolioBuildRequest,
     PaperStartRequest,
+    RoundsConfigureRequest,
     ValidationRunRequest,
 )
 
@@ -122,12 +125,19 @@ class DashboardController:
 
         self._candles: deque[dict[str, Any]] = deque(maxlen=max(32, int(max_candle_history)))
         self._last_candle_symbol: str = self.runner.active_symbol
+        self._last_round_number: int = 0
+        self._measured_sps: float = 20.0
         self._last_notified_regime: str = "sideways"
         self._synthetic_params: SyntheticParamsConfig = self.config.data.synthetic.model_copy(
             deep=True
         )
         self._ws_clients: int = 0
         self._exhausted: bool = False
+        self.round_engine: EpisodicRoundEngine | None = None
+        if self.config.rounds.enabled:
+            self.round_engine = EpisodicRoundEngine(self.runner, self.config.rounds)
+            self._last_candle_symbol = self.runner.active_symbol
+            self._last_round_number = self.round_engine.round_number
 
         self._stop_event = threading.Event()
         self._step_thread: threading.Thread | None = None
@@ -170,26 +180,115 @@ class DashboardController:
         self._step_thread = None
         self.paper_manager.stop()
 
-    def step_once(self) -> dict[str, Any] | None:
-        """Execute a single ArenaRunner step safely under _step_lock."""
+    def _update_measured_sps(self, steps: int, elapsed_sec: float) -> None:
+        if steps <= 0 or elapsed_sec <= 1e-6:
+            return
+        instant = min(2000.0, max(0.5, float(steps) / float(elapsed_sec)))
+        self._measured_sps = 0.75 * self._measured_sps + 0.25 * instant
+
+    def _step_round_batch(self, batch_size: int) -> dict[str, Any] | None:
+        """Advance EpisodicRoundEngine by up to `batch_size` bars in Turbo mode."""
+        t0 = time.perf_counter()
+        executed = 0
+        tel: dict[str, Any] | None = None
+        new_candles: list[dict[str, Any]] = []
+        round_switched = False
         with self._step_lock:
-            try:
-                tel = self.runner.step()
-            except StopIteration:
-                self._exhausted = True
-                self.runner.control_state.set_paused(True)
-                self._publish_control_patch(include_synthetic=False)
+            engine = self.round_engine
+            if engine is None:
                 return None
+            prev_round_num = engine.round_number
+            win = engine.current_window
+            if win is not None:
+                remaining = max(1, len(win.round_bars) - engine._bar_cursor)
+                eff_batch = min(max(1, int(batch_size)), remaining)
+            else:
+                eff_batch = max(1, int(batch_size))
+
+            for idx in range(eff_batch):
+                is_last = idx == (eff_batch - 1)
+                tel_out, round_done = engine.step(
+                    publish_telemetry=is_last,
+                    measured_steps_per_sec=self._measured_sps,
+                )
+                executed += 1
+                if engine.last_bar is not None:
+                    new_candles.append(EpisodicRoundEngine.bar_to_candle_dict(engine.last_bar))
+                if round_done:
+                    round_switched = True
+                    if tel_out is None:
+                        tel_out = self.runner.get_telemetry()
+                    tel = tel_out
+                    break
+                if is_last:
+                    tel = tel_out
+
+            curr_round_num = engine.round_number
+            curr_sym = self.runner.active_symbol
+            if curr_round_num != prev_round_num:
+                round_switched = True
+
+        self._update_measured_sps(executed, time.perf_counter() - t0)
+
+        with self._candles_lock:
+            if round_switched or curr_round_num != self._last_round_number:
+                self._candles.clear()
+                self._last_round_number = curr_round_num
+                self._last_candle_symbol = curr_sym
+            else:
+                if curr_sym != self._last_candle_symbol:
+                    self._candles.clear()
+                    self._last_candle_symbol = curr_sym
+                for c in new_candles:
+                    self._candles.append(c)
+
+        if round_switched or len(new_candles) > 1:
+            self.runner.telemetry_buffer.publish_patch(
+                {"recent_candles": self.get_recent_candles()}
+            )
+        return tel
+
+    def step_once(self) -> dict[str, Any] | None:
+        """Execute a single ArenaRunner or EpisodicRoundEngine step safely under _step_lock."""
+        t0 = time.perf_counter()
+        round_switched = False
+        curr_round_num = self._last_round_number
+        with self._step_lock:
+            if self.round_engine is not None:
+                prev_round_num = self.round_engine.round_number
+                tel_opt, round_done = self.round_engine.step(
+                    publish_telemetry=True,
+                    measured_steps_per_sec=self._measured_sps,
+                )
+                curr_round_num = self.round_engine.round_number
+                round_switched = round_done or (curr_round_num != prev_round_num)
+                tel = tel_opt if tel_opt is not None else self.runner.get_telemetry()
+            else:
+                try:
+                    tel = self.runner.step()
+                except StopIteration:
+                    self._exhausted = True
+                    self.runner.control_state.set_paused(True)
+                    self._publish_control_patch(include_synthetic=False)
+                    return None
+        self._update_measured_sps(1, time.perf_counter() - t0)
+
         candle = tel.get("candle")
         step_sym = str(tel.get("symbol", self._last_candle_symbol))
         if isinstance(candle, dict):
             switched = False
             with self._candles_lock:
-                if step_sym != self._last_candle_symbol:
+                if round_switched or curr_round_num != self._last_round_number:
+                    self._candles.clear()
+                    self._last_round_number = curr_round_num
+                    self._last_candle_symbol = step_sym
+                    switched = True
+                elif step_sym != self._last_candle_symbol:
                     self._candles.clear()
                     self._last_candle_symbol = step_sym
                     switched = True
-                self._candles.append(copy.deepcopy(candle))
+                if not round_switched:
+                    self._candles.append(copy.deepcopy(candle))
             if switched:
                 self.runner.telemetry_buffer.publish_patch(
                     {"recent_candles": self.get_recent_candles()}
@@ -210,6 +309,13 @@ class DashboardController:
             ctrl = self.runner.control_state
             if ctrl.paused or self._exhausted:
                 self._stop_event.wait(0.05)
+                continue
+
+            engine = self.round_engine
+            if engine is not None and engine.rounds_cfg.turbo_round:
+                # Batch 15 bars without telemetry overhead for 4-8x throughput while updating UI
+                self._step_round_batch(batch_size=15)
+                self._stop_event.wait(0.005)
                 continue
 
             self.step_once()
@@ -247,6 +353,7 @@ class DashboardController:
             payload["exhausted"] = self._exhausted
             payload["controls"] = self.runner.control_state.to_dict()
             payload["synthetic_params"] = self._synthetic_params.model_dump(mode="json")
+            payload["round_status"] = self.get_round_status()
         return payload
 
     def _publish_control_patch(self, *, include_synthetic: bool = False) -> None:
@@ -307,11 +414,156 @@ class DashboardController:
                 "step_idx": int(snap_payload.get("step_idx", 0)),
                 "schema_hash": FEATURE_SCHEMA_HASH,
                 "exhausted": exhausted,
+                "measured_steps_per_sec": round(float(self._measured_sps), 2),
+                "rounds_enabled": self.round_engine is not None,
                 "controls": ctrl,
                 "synthetic_params": syn_dump,
             }
         )
         return out
+
+    def get_round_status(self) -> dict[str, Any]:
+        """Return active Infinite Episodic Rounds state, history, careers, and ETA."""
+        with self._step_lock:
+            if self.round_engine is not None:
+                raw = self.round_engine.get_status(measured_steps_per_sec=self._measured_sps)
+            else:
+                rcfg = self.config.rounds
+                est = estimate_round_duration(
+                    period_days=rcfg.period_days,
+                    timeframe=rcfg.timeframe,
+                    steps_per_sec=max(1.0, self._measured_sps),
+                    turbo_steps_per_sec=max(80.0, self._measured_sps),
+                    turbo=rcfg.turbo_round,
+                )
+                raw = {
+                    "enabled": False,
+                    "round_number": 0,
+                    "symbol": self.runner.active_symbol,
+                    "timeframe": rcfg.timeframe,
+                    "bar_interval_ms": int(est["bar_interval_ms"]),
+                    "period_days": float(rcfg.period_days),
+                    "effective_days": float(rcfg.period_days),
+                    "window_start": "",
+                    "window_end": "",
+                    "data_source": "",
+                    "bars_done": 0,
+                    "bars_total": int(est["bars_per_round"]),
+                    "progress_pct": 0.0,
+                    "alive_count": len(self.runner.population.bots),
+                    "eliminated_count": 0,
+                    "population_size": len(self.runner.population.bots),
+                    "eta_seconds": float(est["estimated_seconds"]),
+                    "turbo_round": bool(rcfg.turbo_round),
+                    "infinite_rounds": bool(rcfg.infinite_rounds),
+                    "symbols": list(rcfg.symbols),
+                    "holdout_oos_days": float(rcfg.holdout_oos_days),
+                    "elite_pct": float(rcfg.elite_pct),
+                    "explorer_pct": float(rcfg.explorer_pct),
+                    "estimate": est,
+                    "availability": {},
+                    "history": [],
+                    "top_careers": [],
+                }
+        out: dict[str, Any] = sanitize_telemetry_json(raw)
+        return out
+
+    def estimate_round(
+        self,
+        *,
+        period_days: float,
+        timeframe: str,
+        turbo: bool = True,
+    ) -> dict[str, Any]:
+        """Estimate bar count, ETA, and UX warnings for a candidate round configuration."""
+        norm_tf = normalize_timeframe(timeframe)
+        raw = estimate_round_duration(
+            period_days=float(period_days),
+            timeframe=norm_tf,
+            steps_per_sec=max(1.0, float(self._measured_sps)),
+            turbo_steps_per_sec=max(80.0, float(self._measured_sps)),
+            turbo=bool(turbo),
+        )
+        raw["measured_steps_per_sec"] = round(float(self._measured_sps), 2)
+        out: dict[str, Any] = sanitize_telemetry_json(raw)
+        return out
+
+    def configure_rounds(self, req: RoundsConfigureRequest) -> dict[str, Any]:
+        """Enable, disable, or reconfigure Infinite Episodic Rounds mode live."""
+        with self._step_lock:
+            merged = self.config.rounds.model_dump()
+            updates = req.model_dump(exclude_none=True, exclude={"restart_now"})
+            if "timeframe" in updates:
+                updates["timeframe"] = normalize_timeframe(str(updates["timeframe"]))
+            merged.update(updates)
+            new_cfg = RoundsConfig.model_validate(merged)
+            self.config = self.config.model_copy(update={"rounds": new_cfg})
+            self.runner.config = self.runner.config.model_copy(update={"rounds": new_cfg})
+
+            if not new_cfg.enabled:
+                self.round_engine = None
+                self._last_round_number = 0
+                status = self.get_round_status()
+                self.runner.telemetry_buffer.publish_patch({"round_status": status})
+                return status
+
+            if self.round_engine is None:
+                self.round_engine = EpisodicRoundEngine(self.runner, new_cfg)
+                self._exhausted = False
+                self._last_round_number = self.round_engine.round_number
+                self._last_candle_symbol = self.runner.active_symbol
+                with self._candles_lock:
+                    self._candles.clear()
+            else:
+                prev_num = self.round_engine.round_number
+                self.round_engine.reconfigure(new_cfg, restart_now=req.restart_now)
+                self._exhausted = False
+                if self.round_engine.round_number != prev_num:
+                    self._last_round_number = self.round_engine.round_number
+                    self._last_candle_symbol = self.runner.active_symbol
+                    with self._candles_lock:
+                        self._candles.clear()
+
+            status = self.get_round_status()
+            self.runner.telemetry_buffer.publish_patch(
+                {
+                    "round_status": status,
+                    "recent_candles": self.get_recent_candles(),
+                    "symbol": self.runner.active_symbol,
+                    "exhausted": False,
+                }
+            )
+            return status
+
+    def complete_round_turbo(self) -> dict[str, Any]:
+        """Immediately complete the remainder of the current round at unthrottled Turbo speed."""
+        with self._step_lock:
+            if self.round_engine is None:
+                raise UnsupportedModeError("Modalità Round Infiniti non attiva")
+            t0 = time.perf_counter()
+            win = self.round_engine.current_window
+            remaining = (
+                max(0, len(win.round_bars) - self.round_engine._bar_cursor)
+                if win is not None
+                else 0
+            )
+            raw = self.round_engine.complete_current_round_turbo(
+                measured_steps_per_sec=max(80.0, self._measured_sps)
+            )
+            self._update_measured_sps(remaining, time.perf_counter() - t0)
+            self._last_round_number = self.round_engine.round_number
+            self._last_candle_symbol = self.runner.active_symbol
+            with self._candles_lock:
+                self._candles.clear()
+            status: dict[str, Any] = sanitize_telemetry_json(raw)
+            self.runner.telemetry_buffer.publish_patch(
+                {
+                    "round_status": status,
+                    "recent_candles": [],
+                    "symbol": self.runner.active_symbol,
+                }
+            )
+            return status
 
     def get_genealogy(self) -> dict[str, Any]:
         """Return vital rates, genealogy events, and living bot lineage records."""

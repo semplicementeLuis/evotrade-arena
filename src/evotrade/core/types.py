@@ -89,10 +89,13 @@ class Candle1m:
     volume: float
     funding_rate: float = 0.0
     spread_bps: float = 2.0
+    interval_ms: int = 60_000
 
     def __post_init__(self) -> None:
         if self.ts_ms < 0:
             raise ValueError(f"Candle1m.ts_ms must be >= 0, got {self.ts_ms}")
+        if self.interval_ms <= 0:
+            raise ValueError(f"Candle1m.interval_ms must be > 0, got {self.interval_ms}")
         if self.open <= 0.0 or self.low <= 0.0 or self.close <= 0.0:
             raise ValueError("Candle1m OHLC prices must be strictly positive")
         if self.high < self.low:
@@ -116,12 +119,12 @@ class Candle1m:
 
     @property
     def close_ts_ms(self) -> int:
-        return self.ts_ms + 60_000
+        return self.ts_ms + self.interval_ms
 
 
 @dataclass(frozen=True, slots=True)
 class Candle5m:
-    """Strictly closed 5-minute OHLCV bar."""
+    """Strictly closed higher-timeframe (5x base bar, default 5m) OHLCV bar."""
 
     ts_ms: int
     close_ts_ms: int
@@ -130,13 +133,16 @@ class Candle5m:
     low: float
     close: float
     volume: float
+    interval_ms: int = 300_000
 
     def __post_init__(self) -> None:
         if self.ts_ms < 0:
             raise ValueError(f"Candle5m.ts_ms must be >= 0, got {self.ts_ms}")
-        if self.close_ts_ms != self.ts_ms + 300_000:
+        if self.interval_ms <= 0:
+            raise ValueError(f"Candle5m.interval_ms must be > 0, got {self.interval_ms}")
+        if self.close_ts_ms != self.ts_ms + self.interval_ms:
             raise ValueError(
-                f"Candle5m.close_ts_ms ({self.close_ts_ms}) must equal ts_ms + 300_000"
+                f"Candle5m.close_ts_ms ({self.close_ts_ms}) must equal ts_ms + {self.interval_ms}"
             )
         if self.open <= 0.0 or self.low <= 0.0 or self.close <= 0.0:
             raise ValueError("Candle5m OHLC prices must be strictly positive")

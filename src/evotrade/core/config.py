@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,6 +13,23 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from evotrade.core.types import BreedType, RegimeTag
+
+_TF_RE = re.compile(r"^\s*(\d+)\s*(m|min|h|hr|d|g|gg)\s*$", re.IGNORECASE)
+
+
+def _normalize_timeframe_local(tf: str) -> str:
+    m = _TF_RE.match(str(tf or ""))
+    if not m:
+        raise ValueError(f"Unsupported timeframe format: {tf!r}")
+    count = int(m.group(1))
+    unit_raw = m.group(2).lower()
+    if count <= 0:
+        raise ValueError(f"Timeframe count must be > 0, got {tf!r}")
+    if unit_raw in ("m", "min"):
+        return f"{count}m"
+    if unit_raw in ("h", "hr"):
+        return f"{count}h"
+    return f"{count}d"
 
 
 class PairConstraintOverride(BaseModel):
@@ -235,6 +253,39 @@ class ValidationConfig(BaseModel):
     cross_asset_symbols: list[str] = Field(default_factory=lambda: ["ETH/USDT", "SOL/USDT"])
 
 
+class RoundsConfig(BaseModel):
+    """Episodic infinite-rounds (seasons/levels) evolution on real historical windows."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    enabled: bool = False
+    timeframe: str = "15m"
+    period_days: float = Field(default=30.0, gt=0.25, le=1825.0)
+    symbols: list[str] = Field(default_factory=lambda: ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
+    holdout_oos_days: float = Field(default=0.0, ge=0.0, le=365.0)
+    warmup_bars: int = Field(default=64, ge=16, le=256)
+    elite_pct: float = Field(default=0.15, ge=0.05, le=0.50)
+    explorer_pct: float = Field(default=0.10, ge=0.0, le=0.40)
+    turbo_round: bool = True
+    infinite_rounds: bool = True
+    auto_checkpoint_every_rounds: int = Field(default=5, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_rounds(self) -> RoundsConfig:
+        self.timeframe = _normalize_timeframe_local(self.timeframe)
+        if self.elite_pct + self.explorer_pct > 0.90:
+            raise ValueError("rounds.elite_pct + rounds.explorer_pct must be <= 0.90")
+        if self.symbols:
+            cleaned: list[str] = []
+            for sym in self.symbols:
+                s = str(sym).strip()
+                if len(s) >= 3 and s not in cleaned:
+                    cleaned.append(s)
+            if cleaned:
+                self.symbols = cleaned
+        return self
+
+
 class ServerConfig(BaseModel):
     """Compute mode, device selection, and FastAPI/WebSocket LAN server settings."""
 
@@ -302,6 +353,7 @@ class ArenaConfig(BaseModel):
     features: FeaturesConfig = Field(default_factory=FeaturesConfig)
     breeds: BreedsConfig = Field(default_factory=BreedsConfig)
     ecology: EcologyConfig = Field(default_factory=EcologyConfig)
+    rounds: RoundsConfig = Field(default_factory=RoundsConfig)
     validation: ValidationConfig = Field(default_factory=ValidationConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
 
